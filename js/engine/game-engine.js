@@ -1,0 +1,6725 @@
+import*as THREE from'three';
+
+import{
+GLTFLoader}
+from'three/addons/loaders/GLTFLoader.js';
+
+import{
+OrbitControls}
+from'three/addons/controls/OrbitControls.js';
+
+import{
+RoomEnvironment}
+from'three/addons/environments/RoomEnvironment.js';
+
+import { Reflector } from 'three/addons/objects/Reflector.js';
+
+import { MODEL_INFO } from '../cars/registry.js';
+import { prepareWheelRig as prepareFerrariWheelRig } from '../../cars/ferrari/vehicle.js';
+import { prepareWheelRig as preparePorscheWheelRig } from '../../cars/porsche/vehicle.js';
+import { loadCircuitMap } from '../../map/rendering/circuit-map.js';
+import { createRandomCircuitMap } from '../../map/generation/random-track-generator.js';
+import { resolveRegisteredTrackComponentCollisions } from '../../map/core/track-component-collision.js';
+import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from '../controls/keyboard-bindings.js';
+
+(()=>{
+
+const canvas=document.getElementById('carCanvas');
+
+const stage=document.querySelector('.stage');
+
+const loading=document.getElementById('loading');
+
+const loadTitle=document.getElementById('loadTitle');
+
+const loadSub=document.getElementById('loadSub');
+
+const progressBar=document.getElementById('progressBar');
+
+const status=document.querySelector('.status');
+
+const autoButton=document.getElementById('autoRotate');
+
+const steeringWheel=document.getElementById('steeringWheel');
+
+const accelerator=document.getElementById('accelerator');
+
+const brakePedal=document.getElementById('brake');
+
+const steerValue=document.getElementById('steerValue');
+
+const throttleValue=document.getElementById('throttleValue');
+
+const brakeValue=document.getElementById('brakeValue');
+
+const speedValue=document.getElementById('speedValue');
+
+const damageValue=document.getElementById('damageValue');
+
+const rpmValue=document.getElementById('rpmValue');
+
+const clutchPedal=document.getElementById('clutch');
+
+const startEngineButton=document.getElementById('startEngine');
+
+const startEngineDriveButton=document.getElementById('startEngineDriveMode');
+
+const appShell=document.querySelector('.app');
+
+const modeHome=document.getElementById('modeHome');
+const modeGrid=document.getElementById('modeGrid');
+const worldPicker=document.getElementById('worldPicker');
+const worldPickerError=document.getElementById('worldPickerError');
+const randomTrackLength=document.getElementById('randomTrackLength');
+
+const returnHomeButton=document.getElementById('returnHome');
+
+let currentExperience='menu';
+
+let drivingModeOwnsFullscreen=false;
+
+const gearGate=document.getElementById('gearGate');
+
+const gearKnob=document.getElementById('gearKnob');
+
+const knobLabel=document.getElementById('knobLabel');
+
+const gearBox=document.getElementById('gearBox');
+const gearPod=document.querySelector('.gear-pod');
+
+const gearValue=document.getElementById('gearValue');
+
+const clutchValue=document.getElementById('clutchValue');
+
+const driveMsg=document.getElementById('driveMsg');
+
+const distValue=document.getElementById('distValue');
+
+const carSelector=document.getElementById('carSelector');
+
+const carTitle=document.getElementById('carTitle');
+
+const footerNote=document.getElementById('footerNote');
+
+const multiplayerToggle=document.getElementById('multiplayerToggle');
+
+const multiplayerPanel=document.getElementById('multiplayerPanel');
+
+const multiplayerClose=document.getElementById('mpClose');
+
+const mpStatus=document.getElementById('mpStatus');
+
+const mpStats=document.getElementById('mpStats');
+
+const mpRoster=document.getElementById('mpRoster');
+
+const mpRoomCode=document.getElementById('mpRoomCode');
+const mpWorldSetup=document.getElementById('mpWorldSetup');
+const mpWorldChoice=document.getElementById('mpWorldChoice');
+const mpRandomTrackLength=document.getElementById('mpRandomTrackLength');
+const mpRandomLengthField=document.getElementById('mpRandomLengthField');
+const mpWorldProgress=document.getElementById('mpWorldProgress');
+const mpWorldProgressTitle=document.getElementById('mpWorldProgressTitle');
+const mpWorldProgressValue=document.getElementById('mpWorldProgressValue');
+const mpWorldProgressBar=document.getElementById('mpWorldProgressBar');
+const mpWorldProgressText=document.getElementById('mpWorldProgressText');
+
+let renderer,scene,camera,orbit,carRoot,environmentTarget;
+let circuitMap=null;
+let originalCircuitMap=null;
+let randomCircuitMap=null;
+let carAudioLoadPromise=Promise.resolve();
+
+let activeModelId=null;
+
+let modelLoadToken=0;
+
+const modelBlobCache=new Map();
+const modelBlobLoads=new Map();
+
+let wheelRig=[];
+
+let carPivot,carTilt,keyLight;
+
+let multiplayerSpawnSlot=-1;
+
+let vehicleDamage=0,lastDamageImpactAt=0;
+
+let damageSmokeGroup=null,damageSmokeParticles=[],damageSmokeTexture=null;
+
+let chaseCam=true,orbitDragging=false;
+
+let autoGear=false,autoRange='D',autoClutch=false,autoShifting=false,autoShiftTime=0,autoTarget=0;
+
+const carPos=new THREE.Vector3();
+let lastTrackPositionPublish=0;
+
+function publishTrackPlayerPosition(){
+  window.dispatchEvent(new CustomEvent('simulator:player-position',{
+    detail:{x:carPos.x,z:carPos.z,heading:carHeading,speed:vehicleSpeed}
+  }));
+}
+
+/** Publish the active world's backend road alignment to the minimap/full-lap HUD. */
+function publishActiveRoadAlignment(map=circuitMap){
+  if(!map)return false;
+  const roadAlignment=map.roadAlignment||null;
+  const alignmentPoints=Array.isArray(roadAlignment?.points)?roadAlignment.points:null;
+  const centerline=alignmentPoints
+    ? alignmentPoints.map(point=>({x:point.x,z:point.z}))
+    : Array.isArray(map.centerline)?map.centerline:null;
+  if(!centerline||centerline.length<2)return false;
+  window.dispatchEvent(new CustomEvent('simulator:map-generated',{
+    detail:{
+      name:map.name||'ACTIVE TRACK',
+      roadAlignment,
+      centerline,
+      roadWidth:roadAlignment?.roadWidth||map.roadWidth,
+      spawn:map.spawn,
+      corners:map.corners,
+      start:map.start,
+      closed:roadAlignment?.closed??true,
+    }
+  }));
+  return true;
+}
+
+let carHeading=0,wheelBase=2.7,wheelRadius=0.35,odometer=0;
+
+let prevSpeed=0,longAccelSmooth=0,latAccelSmooth=0,pitchAngle=0,rollAngle=0;
+
+const initialOffset=new THREE.Vector3();
+
+const UP=new THREE.Vector3(0,1,0);
+
+let loaded=false;
+
+let lastFrame=0;
+let lastUiRenderTime=0;
+let lastPerformanceScaleAt=0;
+let frameTimeEmaMs=16.7;
+let renderPixelRatioCap=1.25;
+let renderPixelRatioFloor=0.9;
+let orbitDampingFrames=0;
+
+let wheelSpinAngle=0;
+
+let vehicleSpeed=0;
+
+let engineRPM=0;
+
+let currentYawRate=0;
+
+
+
+let mpClient=null;
+let MultiplayerClientClass=null;
+
+async function loadMultiplayerClientClass(){
+if(MultiplayerClientClass)return MultiplayerClientClass;
+const module=await import('./multiplayer.js');
+if(!module||typeof module.MultiplayerClient!=='function')throw new Error('The multiplayer module did not provide a client.');
+MultiplayerClientClass=module.MultiplayerClient;
+return MultiplayerClientClass;
+}
+
+let remoteProfiles={
+}
+;
+
+const remoteCarViews=new Map();
+
+const remoteTemplateCache=new Map();
+
+const pendingRemoteBuilds=new Map();
+
+let shakeImpulse=0,lastHapticAt=0;
+
+let throttle=0;
+
+let throttleTarget=0;
+
+let brake=0;
+
+let brakeTarget=0;
+
+let steeringAngle=0;
+
+let steeringTarget=0;
+
+let steeringPointerId=null;
+
+let steeringLastPointerAngle=null;
+
+let keyboardSteering=new Set();
+
+let tiltSteeringEnabled=false,tiltSteeringCenter=null,tiltSteeringValue=0;
+
+let wheelSpinAxis=new THREE.Vector3(1,0,0);
+
+let wheelSteerAxis=new THREE.Vector3(0,0,1);
+
+const wheelSpinQuaternion=new THREE.Quaternion();
+
+const wheelSteerQuaternion=new THREE.Quaternion();
+
+const combinedQuaternion=new THREE.Quaternion();
+
+const initialCameraPosition=new THREE.Vector3();
+
+const initialTarget=new THREE.Vector3();
+
+const modelCenter=new THREE.Vector3();
+
+const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,v));
+
+const smooth=(current,target,rate,dt)=>current+(target-current)*(1-Math.exp(-rate*dt));
+
+const STEERING_WHEEL_LIMIT=360;
+
+/* Lower gain keeps small phone movements from causing sharp steering inputs. */
+const TILT_STEERING_GAIN=6;
+
+const STEERING_ROAD_MAX_DEG=34;
+
+const KEYBOARD_STEERING_ANGLE=STEERING_WHEEL_LIMIT*(48/135);
+
+function steeringPointerAngle(clientX,clientY){
+
+const rect=steeringWheel.getBoundingClientRect();
+
+return Math.atan2(
+clientY-(rect.top+rect.height/2),
+clientX-(rect.left+rect.width/2)
+);
+
+}
+
+function beginSteeringPointer(clientX,clientY){
+
+steeringLastPointerAngle=steeringPointerAngle(clientX,clientY);
+
+}
+
+/* Steering-wheel roll of the phone, in degrees. Positive = phone turned counter-clockwise (left turn).
+   Uses the direction of "world up" in the device frame (third row of the W3C rotation matrix Rz(a)Rx(b)Ry(g)),
+   so it needs no alpha, has no gimbal problem when the phone is held upright, and is corrected for the screen
+   orientation (portrait / landscape / reversed). */
+function deviceTiltValue(event){
+
+const b=event.beta,g=event.gamma;
+
+if(!Number.isFinite(b)||!Number.isFinite(g))return NaN;
+
+const rad=Math.PI/180;
+
+const ux=-Math.cos(b*rad)*Math.sin(g*rad);
+
+const uy=Math.sin(b*rad);
+
+const angle=(((screen.orientation?.angle??window.orientation??0)%360)+360)%360*rad;
+
+const sx=ux*Math.cos(angle)-uy*Math.sin(angle);
+
+const sy=ux*Math.sin(angle)+uy*Math.cos(angle);
+
+if(Math.hypot(sx,sy)<0.3)return NaN;
+ /* phone lying nearly flat: roll is undefined, ignore */
+return Math.atan2(sx,sy)/rad;
+
+}
+
+function handleTiltSteering(event){
+
+if(!tiltSteeringEnabled)return;
+
+const raw=deviceTiltValue(event);
+
+if(!Number.isFinite(raw))return;
+
+if(tiltSteeringCenter===null){
+tiltSteeringCenter=raw;
+tiltSteeringValue=0;
+return;
+}
+
+let offset=raw-tiltSteeringCenter;
+
+if(offset>180)offset-=360;
+
+if(offset<-180)offset+=360;
+
+const deadZone=3;
+
+const adjusted=Math.abs(offset)<=deadZone?0:Math.sign(offset)*(Math.abs(offset)-deadZone);
+
+tiltSteeringValue=clamp(-adjusted*TILT_STEERING_GAIN,-STEERING_WHEEL_LIMIT,STEERING_WHEEL_LIMIT);
+ /* left tilt -> negative = steer left */
+}
+
+async function toggleTiltSteering(){
+
+const button=document.getElementById('tiltSteering');
+
+if(tiltSteeringEnabled){
+
+ tiltSteeringEnabled=false;
+tiltSteeringCenter=null;
+tiltSteeringValue=0;
+
+ appShell?.classList.remove('tilt-steering-active');
+
+ window.removeEventListener('deviceorientation',handleTiltSteering);
+
+ button?.classList.remove('active');
+
+ if(button)button.textContent='Tilt steering: OFF';
+
+ if(driveMsg){
+driveMsg.textContent='TILT STEERING OFF';
+driveMsg.className='drive-msg show warn';
+setTimeout(()=>driveMsg.classList.remove('show'),1200);
+}
+
+ return;
+
+}
+
+try{
+
+ if(!window.isSecureContext&&location.hostname!=='localhost'&&location.hostname!=='127.0.0.1')throw new Error('Tilt steering requires a secure HTTPS connection.');
+
+ if(!('DeviceOrientationEvent' in window))throw new Error('This device does not provide motion sensors. Use the steering wheel instead.');
+
+ if(typeof DeviceOrientationEvent.requestPermission==='function'){
+
+  const permission=await DeviceOrientationEvent.requestPermission();
+
+  if(permission!=='granted')throw new Error('Motion sensor permission was not granted.');
+
+ }
+
+ tiltSteeringEnabled=true;
+tiltSteeringCenter=null;
+tiltSteeringValue=0;
+
+ appShell?.classList.add('tilt-steering-active');
+
+ window.addEventListener('deviceorientation',handleTiltSteering,{
+passive:true}
+);
+
+ if(!window.__tiltOrientationBound){
+  window.__tiltOrientationBound=true;
+  const recentre=()=>{tiltSteeringCenter=null;};
+  window.addEventListener('orientationchange',recentre);
+  screen.orientation?.addEventListener?.('change',recentre);
+ }
+
+ button?.classList.add('active');
+
+ if(button)button.textContent='Tilt steering: ON';
+
+ if(driveMsg){
+driveMsg.textContent='HOLD PHONE STRAIGHT · TILT LEFT OR RIGHT TO STEER';
+driveMsg.className='drive-msg show warn';
+setTimeout(()=>driveMsg.classList.remove('show'),2600);
+}
+
+}
+catch(error){
+
+ if(driveMsg){
+driveMsg.textContent=error?.message||'Tilt steering is not available on this device.';
+driveMsg.className='drive-msg show danger';
+setTimeout(()=>driveMsg.classList.remove('show'),3000);
+}
+
+}
+
+}
+
+function moveSteeringPointer(clientX,clientY){
+
+if(steeringLastPointerAngle===null){
+
+beginSteeringPointer(clientX,clientY);
+
+return;
+
+}
+
+const nextAngle=steeringPointerAngle(clientX,clientY);
+
+let delta=nextAngle-steeringLastPointerAngle;
+
+if(delta>Math.PI)delta-=Math.PI*2;
+
+else if(delta<-Math.PI)delta+=Math.PI*2;
+
+steeringLastPointerAngle=nextAngle;
+
+steeringTarget=clamp(
+steeringTarget+THREE.MathUtils.radToDeg(delta),
+-STEERING_WHEEL_LIMIT,
+STEERING_WHEEL_LIMIT
+);
+
+}
+
+function triggerFeedback(intensity=0.2,hapticPattern=null){
+
+shakeImpulse=Math.max(shakeImpulse,clamp(intensity,0,1));
+
+if(hapticPattern&&typeof navigator!=='undefined'&&typeof navigator.vibrate==='function'){
+
+const now=performance.now();
+
+if(now-lastHapticAt>110){
+
+try{
+navigator.vibrate(hapticPattern);
+lastHapticAt=now;
+}
+catch(_){
+}
+
+}
+
+}
+
+}
+
+function updateScreenShake(dt,time){
+
+shakeImpulse=Math.max(0,shakeImpulse-dt*3.8);
+
+const idleVibration=engineRunning&&!engineStarting?0.075+(throttle/100)*0.10:0;
+
+const amplitude=Math.max(shakeImpulse,idleVibration);
+
+const x=Math.sin(time*0.061)*amplitude*2.1;
+
+const y=Math.cos(time*0.047)*amplitude*1.15;
+
+stage.style.transform=`translate3d(${
+x.toFixed(2)}
+px,${
+y.toFixed(2)}
+px,0)`;
+
+}
+
+const GATE={
+cols:[30,80,130,180],NY:75,TOP:34,BOT:116,zone:7}
+;
+
+const KMH_PER_KRPM=[0,7.8,12.8,17.8,23.3,28.3,33.3];
+
+const REVERSE_KMH_PER_KRPM=4.4;
+
+const GEAR_ACCEL=[0,8.8,7.2,5.8,4.6,3.6,2.8];
+
+const REVERSE_ACCEL=3.4;
+
+// Stronger racing-style braking: about 300 -> 150 km/h in ~3 seconds at full input.
+// The full 300 -> 0 km/h stop remains roughly 6 seconds, not an instant lock-up.
+const MAX_BRAKE_DECEL=14.0;
+const AUTO_RANGE_CHANGE_SPEED=0.8; // m/s; wait until nearly stopped before changing direction.
+
+const IDLE_RPM=1000,REDLINE_RPM=9000,LIMITER_RPM=8950;
+
+const SLOT={
+1:[0,'T'],2:[0,'B'],3:[1,'T'],4:[1,'B'],5:[2,'T'],6:[2,'B'],'-1':[3,'B']}
+;
+
+let gear=0;
+
+let engineRunning=false,engineStarting=false,engineStalled=false;
+
+let engineStartTimer=0,engineStallTimer=0;
+
+let clutchPos=0,clutchTarget=0,clutchKey=false;
+
+const clutchPointers=new Map();
+
+const acceleratorPointers=new Set();
+
+const brakePointers=new Set();
+
+let keyboardThrottlePressed=false;
+let keyboardBrakePressed=false;
+
+const syncPedalTargets=()=>{
+  const braking=keyboardBrakePressed||brakePointers.size>0;
+  const accelerating=(keyboardThrottlePressed||acceleratorPointers.size>0)&&!braking;
+  brakeTarget=braking?100:0;
+  throttleTarget=accelerating?100:0;
+};
+
+const touchRoles=new Map();
+
+const isTouchDevice=(navigator.maxTouchPoints||0)>0||
+(window.matchMedia&&window.matchMedia('(pointer: coarse)').matches);
+
+const knob={
+x:105,y:GATE.NY}
+;
+
+let gateDrag=null,gearOverride=null,gearOverrideTimer=0,grindTimer=0;
+
+const gearLabel=g=>g===0?'N':g<0?'R':String(g);
+
+const slotPos=g=>({
+x:GATE.cols[SLOT[g][0]],y:SLOT[g][1]==='T'?GATE.TOP:GATE.BOT}
+);
+
+const torqueCurve=rpm=>{
+
+const r=rpm/1000;
+
+if(r<1)return 0.45+0.1*r;
+
+if(r<4)return 0.55+0.45*(r-1)/3;
+
+if(r<7)return 1;
+
+if(r<8.8)return 1-0.22*(r-7)/1.8;
+
+return 0.78;
+
+}
+;
+
+function updateClutch(dt){
+
+let fingerTarget=0;
+
+for(const pointer of clutchPointers.values())fingerTarget=Math.max(fingerTarget,pointer.target);
+
+clutchTarget=Math.max(fingerTarget,clutchKey?100:0,autoClutch?100:0);
+
+const rate=clutchPos<clutchTarget?18:(clutchPointers.size?15:(autoGear?6.5:3.6));
+
+clutchPos=clamp(smooth(clutchPos,clutchTarget,rate,dt),0,100);
+
+}
+
+function gateStep(budget,D,pedal){
+
+const G=GATE,cols=G.cols;
+
+const colTop=i=>i===3?G.NY:G.TOP;
+
+const inCol=Math.abs(knob.y-G.NY)>0.01;
+
+let ci=-1;
+
+if(inCol){
+ci=0;
+for(let i=1;
+i<4;
+i++)if(Math.abs(knob.x-cols[i])<Math.abs(knob.x-cols[ci]))ci=i;
+}
+
+let best={
+type:'bar',x:clamp(D.x,cols[0],cols[3]),y:G.NY}
+;
+
+best.d=Math.hypot(D.x-best.x,D.y-best.y)-(inCol?0:6);
+
+for(let i=0;
+i<4;
+i++){
+
+const c={
+type:'col',i,x:cols[i],y:clamp(D.y,colTop(i),G.BOT)}
+;
+
+c.d=Math.hypot(D.x-c.x,D.y-c.y)-(inCol&&ci===i?6:0);
+
+if(c.d<best.d)best=c;
+
+}
+
+let ty=best.y;
+
+if(best.type==='col'){
+
+const i=best.i;
+
+if(gear===0&&pedal<0.5){
+
+const lo=colTop(i)+(i===3?0:14),hi=G.BOT-14;
+
+if((best.y<lo-1||best.y>hi+1)&&(gateDrag||gearOverride))grindTimer=0.9;
+
+ty=clamp(ty,lo,hi);
+
+}
+else{
+
+const ends=i===3?[G.BOT]:[G.TOP,G.BOT];
+
+for(const e of ends)if(Math.abs(ty-e)<=9)ty=e;
+
+}
+
+}
+
+let left=budget;
+
+const mv=(key,t)=>{
+
+const d=t-knob[key],s=Math.min(Math.abs(d),left);
+
+knob[key]+=Math.sign(d)*s;
+left-=s;
+
+if(Math.abs(t-knob[key])<1e-6){
+knob[key]=t;
+return true;
+}
+
+return false;
+
+}
+;
+
+if(best.type==='col'){
+
+if(inCol&&ci===best.i){
+knob.x=cols[best.i];
+mv('y',ty);
+}
+
+else{
+
+if(inCol&&!mv('y',G.NY))return;
+
+if(mv('x',cols[best.i]))mv('y',ty);
+
+}
+
+}
+else{
+
+if(inCol&&!mv('y',G.NY))return;
+
+mv('x',best.x);
+
+}
+
+}
+
+function updateGearbox(dt){
+
+const pedal=clutchPos/100;
+
+const sub=3,h=dt/sub;
+
+for(let i=0;
+i<sub;
+i++){
+
+let D,speed;
+
+if(gateDrag){
+D={
+x:gateDrag.px-gateDrag.offX,y:gateDrag.py-gateDrag.offY}
+;
+speed=1200;
+}
+
+else if(gearOverride){
+D=gearOverride.neutral?{
+x:knob.x,y:GATE.NY}
+:gearOverride;
+speed=650;
+}
+
+else if(gear!==0){
+D=slotPos(gear);
+speed=500;
+}
+
+else{
+D={
+x:knob.x,y:GATE.NY}
+;
+speed=500;
+}
+
+gateStep(speed*h,D,pedal);
+
+}
+
+const ci=GATE.cols.findIndex(c=>Math.abs(knob.x-c)<0.6);
+
+let g=0;
+
+if(ci>=0){
+
+if(ci!==3&&Math.abs(knob.y-GATE.TOP)<0.6)g=[1,3,5][ci];
+
+else if(Math.abs(knob.y-GATE.BOT)<0.6)g=ci===3?-1:[2,4,6][ci];
+
+}
+
+gear=g;
+
+if(gearOverride){
+
+gearOverrideTimer-=dt;
+
+const reached=gearOverride.neutral?Math.abs(knob.y-GATE.NY)<0.6:Math.hypot(knob.x-gearOverride.x,knob.y-gearOverride.y)<0.6;
+
+if(reached||gearOverrideTimer<=0)gearOverride=null;
+
+}
+
+grindTimer=Math.max(0,grindTimer-dt);
+
+}
+
+function requestGear(g){
+
+if(g===gear)return;
+
+if(g!==0&&clutchPos<50&&!clutchIsCommanded()){
+
+grindTimer=0.9;
+
+triggerFeedback(0.48,[24,18,24]);
+
+return;
+
+}
+
+gearOverride=g===0?{
+neutral:true}
+:slotPos(g);
+
+gearOverrideTimer=1.6;
+
+}
+
+function updateDrivetrain(dt){
+
+if(engineStarting){
+
+if(!clutchIsCommanded()){
+
+engineStartTimer=0;
+
+engineStarting=false;
+
+if(typeof SND!=='undefined')SND.cancelStart();
+
+driveMsg.textContent='START CANCELLED — HOLD THE CLUTCH FULLY WHILE THE ENGINE CRANKS';
+
+driveMsg.className='drive-msg show danger';
+
+triggerFeedback(0.28,[24,18]);
+
+}
+else{
+
+engineStartTimer-=dt;
+
+if(engineStartTimer<=0){
+
+engineStartTimer=0;
+
+engineStarting=false;
+
+engineRunning=true;
+
+engineStalled=false;
+
+engineStallTimer=0;
+
+engineRPM=IDLE_RPM;
+
+triggerFeedback(0.24,[16,24,16]);
+
+}
+
+}
+
+}
+
+const pedal=clutchPos/100;
+
+const eng=clamp((0.82-pedal)/0.62,0,1);
+
+const thrIn=throttle/100,braking=brake/100;
+
+const dir=gear>0?1:gear<0?-1:0;
+
+const k=gear>0?KMH_PER_KRPM[gear]:gear<0?REVERSE_KMH_PER_KRPM:1;
+
+const alive=engineRunning&&!engineStalled;
+
+const coupled=alive&&dir!==0&&eng>0.001;
+
+const along=vehicleSpeed*dir;
+
+const thr=alive&&engineRPM<LIMITER_RPM?thrIn:0;
+
+let accel=0,decel=0.25;
+
+if(coupled){
+
+const base=gear>0?GEAR_ACCEL[gear]:REVERSE_ACCEL;
+
+const engineHealthFactor=clamp(1-vehicleDamage*0.0048,0.48,1);
+
+accel=dir*thr*torqueCurve(engineRPM)*base*eng*engineHealthFactor;
+
+if(thrIn<0.05&&Math.abs(gear)===1&&along<2.2&&along>-0.5)accel+=dir*1.2*eng;
+
+if(along>0)decel+=(1-thrIn)*eng*0.9*(engineRPM/REDLINE_RPM)*Math.sqrt(7.8/k);
+
+const wheelRPM=Math.max(0,along)*3.6/k*1000;
+
+if(wheelRPM>LIMITER_RPM)decel+=30*eng;
+
+if(along<-0.5)decel+=12*eng;
+
+}
+
+if(engineStalled&&dir!==0&&eng>0.65)decel+=3.0*eng;
+
+decel+=MAX_BRAKE_DECEL*braking;
+
+vehicleSpeed+=(accel-0.00028*vehicleSpeed*Math.abs(vehicleSpeed))*dt;
+
+const dv=decel*dt;
+
+if(Math.abs(vehicleSpeed)<=dv)vehicleSpeed=0;
+
+else vehicleSpeed-=Math.sign(vehicleSpeed)*dv;
+
+vehicleSpeed=clamp(vehicleSpeed,-45/3.6,300/3.6);
+
+if(!alive){
+
+engineStallTimer=0;
+
+engineRPM=smooth(engineRPM,0,8,dt);
+
+}
+else{
+
+const freeTarget=IDLE_RPM+thrIn*(REDLINE_RPM-IDLE_RPM);
+
+if(coupled){
+
+const wheelRPM=Math.max(0,vehicleSpeed*dir)*3.6/k*1000;
+
+const loadedTarget=freeTarget+(wheelRPM-freeTarget)*eng;
+
+engineRPM=smooth(engineRPM,loadedTarget,14,dt);
+
+const stallRisk=!autoGear&&eng>0.72&&wheelRPM<650&&thrIn<0.24;
+
+if(stallRisk&&engineStallTimer<0.02)triggerFeedback(0.30,[20,16]);
+
+engineStallTimer=stallRisk?engineStallTimer+dt:Math.max(0,engineStallTimer-dt*2.5);
+
+if(engineStallTimer>=0.24){
+
+engineStallTimer=0;
+
+engineRunning=false;
+
+engineStalled=true;
+
+engineStarting=false;
+
+engineStartTimer=0;
+
+engineRPM=0;
+
+triggerFeedback(1,[85,35,105]);
+
+}
+
+}
+else{
+
+engineStallTimer=0;
+
+engineRPM=smooth(engineRPM,freeTarget,freeTarget>engineRPM?5.5:3.2,dt);
+
+}
+
+if(engineRunning&&!engineStalled)engineRPM=Math.max(engineRPM,coupled?500:750);
+
+}
+
+engineRPM=clamp(engineRPM,0,REDLINE_RPM);
+
+}
+
+const gatePoint=e=>{
+
+const r=gearGate.getBoundingClientRect();
+
+return{
+x:(e.clientX-r.left)/r.width*210,y:(e.clientY-r.top)/r.height*150}
+;
+
+}
+;
+
+gearGate.addEventListener('pointerdown',e=>{
+
+if(e.pointerType==='touch'||(e.pointerType==='mouse'&&e.button!==0))return;
+
+e.preventDefault();
+
+const p=gatePoint(e);
+
+gateDrag={
+id:e.pointerId,px:p.x,py:p.y,offX:clamp(p.x-knob.x,-10,10),offY:clamp(p.y-knob.y,-10,10)}
+;
+
+gearOverride=null;
+
+}
+);
+
+clutchPedal.addEventListener('pointerdown',e=>{
+
+if(e.pointerType==='touch'||(e.pointerType==='mouse'&&e.button!==0))return;
+
+e.preventDefault();
+
+clutchPointers.set(e.pointerId,{
+startY:e.clientY,target:100}
+);
+
+triggerFeedback(0.10,[7]);
+
+}
+);
+
+clutchPedal.addEventListener('contextmenu',e=>e.preventDefault());
+
+window.addEventListener('pointermove',e=>{
+
+// Touch pedals and the shifter use the legacy multi-touch fallback below.
+// Steering uses Pointer Events directly so touch dragging remains reliable.
+if(e.pointerType==='touch'&&steeringPointerId!==e.pointerId)return;
+
+const clutchPointer=clutchPointers.get(e.pointerId);
+
+if(clutchPointer){
+
+e.preventDefault();
+
+const h=Math.max(40,clutchPedal.getBoundingClientRect().height);
+
+clutchPointer.target=clamp(100-((clutchPointer.startY-e.clientY)/(h*0.95))*100,0,100);
+
+}
+
+if(gateDrag&&gateDrag.id===e.pointerId){
+
+e.preventDefault();
+
+const p=gatePoint(e);
+gateDrag.px=p.x;
+gateDrag.py=p.y;
+
+}
+
+if(steeringPointerId===e.pointerId){
+
+e.preventDefault();
+
+e.stopPropagation();
+
+if(cockpitSteeringDrag&&cockpitSteeringDrag.pointerId===e.pointerId){
+moveCockpitSteeringPointer(e.clientX,e.clientY);
+}
+else{
+moveSteeringPointer(e.clientX,e.clientY);
+}
+
+}
+
+}
+,{
+passive:false}
+);
+
+function releaseTrackedPointer(e){
+
+const id=e.pointerId;
+
+clutchPointers.delete(id);
+
+const wasAccelerating=acceleratorPointers.delete(id);
+
+const wasBraking=brakePointers.delete(id);
+
+if(gateDrag&&gateDrag.id===id)gateDrag=null;
+
+if(steeringPointerId===id){
+
+steeringPointerId=null;
+
+steeringLastPointerAngle=null;
+
+cockpitSteeringDrag=null;
+
+steeringTarget=0;
+
+}
+
+if(wasAccelerating||wasBraking)syncPedalTargets();
+
+}
+
+window.addEventListener('pointerup',releaseTrackedPointer);
+
+window.addEventListener('pointercancel',releaseTrackedPointer);
+
+const touchControlFromTarget=target=>{
+
+const el=target&&target.closest?target.closest('#clutch, #accelerator, #brake, #steeringWheel, #gearGate'):null;
+
+if(!el)return null;
+
+return el.id;
+
+}
+;
+
+const touchKey=identifier=>`touch:${
+identifier}
+`;
+
+const updateTouchPointer=(identifier,touch)=>{
+
+const active=touchRoles.get(identifier);
+
+if(!active)return;
+
+if(active.role==='clutch'){
+
+const h=Math.max(40,clutchPedal.getBoundingClientRect().height);
+
+const pointer=clutchPointers.get(active.key);
+
+if(pointer)pointer.target=clamp(100-((active.startY-touch.clientY)/(h*0.95))*100,0,100);
+
+}
+else if(active.role==='steeringWheel'){
+
+moveSteeringPointer(touch.clientX,touch.clientY);
+
+}
+else if(active.role==='gearGate'&&gateDrag&&gateDrag.id===active.key){
+
+const p=gatePoint(touch);
+
+gateDrag.px=p.x;
+gateDrag.py=p.y;
+
+}
+
+}
+;
+
+function releaseTouchPointer(identifier){
+
+const active=touchRoles.get(identifier);
+
+if(!active)return;
+
+touchRoles.delete(identifier);
+
+clutchPointers.delete(active.key);
+
+const wasAccelerating=acceleratorPointers.delete(active.key);
+
+const wasBraking=brakePointers.delete(active.key);
+
+if(gateDrag&&gateDrag.id===active.key)gateDrag=null;
+
+if(steeringPointerId===active.key){
+
+steeringPointerId=null;
+
+steeringLastPointerAngle=null;
+
+steeringTarget=0;
+
+}
+
+if(wasAccelerating||wasBraking)syncPedalTargets();
+
+}
+
+window.addEventListener('touchstart',event=>{
+
+for(const touch of event.changedTouches){
+
+const role=touchControlFromTarget(touch.target);
+
+if(!role)continue;
+
+// Modern browsers route steering through Pointer Events (including touch).
+// Keep the Touch Events steering path only as a fallback for older browsers.
+if(role==='steeringWheel'&&('PointerEvent' in window))continue;
+
+const key=touchKey(touch.identifier);
+
+const active={
+key,role,startX:touch.clientX,startY:touch.clientY,startAngle:steeringTarget}
+;
+
+touchRoles.set(touch.identifier,active);
+
+if(role==='clutch'){
+
+clutchPointers.set(key,{
+startY:touch.clientY,target:100}
+);
+
+triggerFeedback(0.10,[7]);
+
+}
+else if(role==='accelerator'){
+
+acceleratorPointers.add(key);
+
+syncPedalTargets();
+
+}
+else if(role==='brake'){
+
+brakePointers.add(key);
+
+syncPedalTargets();
+
+}
+else if(role==='steeringWheel'){
+
+steeringPointerId=key;
+
+beginSteeringPointer(touch.clientX,touch.clientY);
+
+}
+else if(role==='gearGate'){
+
+const point=gatePoint(touch);
+
+gateDrag={
+id:key,px:point.x,py:point.y,offX:clamp(point.x-knob.x,-10,10),offY:clamp(point.y-knob.y,-10,10)}
+;
+
+gearOverride=null;
+
+}
+
+}
+
+}
+,{
+capture:true,passive:false}
+);
+
+window.addEventListener('touchmove',event=>{
+
+let handled=false;
+
+for(const touch of event.changedTouches){
+
+if(!touchRoles.has(touch.identifier))continue;
+
+updateTouchPointer(touch.identifier,touch);
+
+handled=true;
+
+}
+
+if(handled&&event.cancelable)event.preventDefault();
+
+}
+,{
+capture:true,passive:false}
+);
+
+window.addEventListener('touchend',event=>{
+
+for(const touch of event.changedTouches){
+
+const target=touch.target;
+
+if(target&&target.closest&&target.closest('#startEngine, #startEngineDriveMode'))requestEngineStart();
+
+releaseTouchPointer(touch.identifier);
+
+}
+
+}
+,{
+capture:false,passive:true}
+);
+
+window.addEventListener('touchcancel',event=>{
+
+for(const touch of event.changedTouches)releaseTouchPointer(touch.identifier);
+
+}
+,{
+capture:true,passive:true}
+);
+
+const releaseDriveInputs=()=>{
+clutchKey=false;
+clutchPointers.clear();
+acceleratorPointers.clear();
+brakePointers.clear();
+keyboardThrottlePressed=false;
+keyboardBrakePressed=false;
+touchRoles.clear();
+throttleTarget=0;
+brakeTarget=0;
+steeringPointerId=null;
+steeringLastPointerAngle=null;
+cockpitSteeringDrag=null;
+steeringTarget=0;
+gateDrag=null;
+}
+;
+
+// The component inspector is a separate, car-free environment. Pause the
+// hidden driving loop while it is open so physics, audio updates and multiplayer
+// position publishing do not continue behind the viewer.
+let trackComponentsViewerActive = Boolean(window.__trackComponentsViewerActive);
+window.addEventListener('simulator:track-components-viewer', event => {
+  trackComponentsViewerActive = Boolean(event.detail?.active);
+  window.__trackComponentsViewerActive = trackComponentsViewerActive;
+  if (trackComponentsViewerActive) {
+    releaseDriveInputs();
+    throttle = 0;
+    brake = 0;
+    vehicleSpeed = 0;
+  }
+  lastFrame = 0;
+});
+
+window.addEventListener('blur',releaseDriveInputs);
+
+document.addEventListener('visibilitychange',()=>{
+if(document.hidden)releaseDriveInputs();
+}
+);
+
+function setFailure(message){
+
+loaded=false;
+
+carSelector.disabled=false;
+
+if(activeModelId)carSelector.value=activeModelId;
+
+loading.classList.add('failed');
+
+loadTitle.textContent='Unable to load the 3D car';
+
+loadSub.textContent='';
+
+document.getElementById('errorText').textContent=message;
+
+}
+
+async function getModelBlob(modelId){
+
+if(modelBlobCache.has(modelId))return modelBlobCache.get(modelId);
+
+if(modelBlobLoads.has(modelId))return modelBlobLoads.get(modelId);
+
+const info=MODEL_INFO[modelId];
+
+if(!info)throw new Error(`Unknown vehicle model: ${modelId}`);
+
+const pending=(async()=>{
+
+const response=await fetch(info.src);
+
+if(!response.ok)throw new Error(`Could not load ${info.title} model (${response.status}). Check the models folder.`);
+
+const blob=await response.blob();
+
+if(blob.size<20)throw new Error(`The ${info.title} model file appears to be empty or incomplete.`);
+
+modelBlobCache.set(modelId,blob);
+
+return blob;
+
+})();
+
+modelBlobLoads.set(modelId,pending);
+
+try{
+return await pending;
+}
+finally{
+if(modelBlobLoads.get(modelId)===pending)modelBlobLoads.delete(modelId);
+}
+
+}
+
+function disposeCarModel(root){
+
+if(!root)return;
+
+const geometries=new Set(),materials=new Set(),textures=new Set();
+
+root.traverse(object=>{
+
+if(object.geometry)geometries.add(object.geometry);
+
+if(object.material){
+
+const list=Array.isArray(object.material)?object.material:[object.material];
+
+for(const material of list){
+
+materials.add(material);
+
+for(const key of Object.keys(material)){
+
+const value=material[key];
+
+if(value&&value.isTexture)textures.add(value);
+
+}
+
+}
+
+}
+
+}
+);
+
+for(const texture of textures)texture.dispose();
+
+for(const material of materials)material.dispose();
+
+for(const geometry of geometries)geometry.dispose();
+
+}
+
+function resetForModelChange(){
+
+cockpitDispose();
+
+SND.stopCar();
+
+vehicleSpeed=0;
+prevSpeed=0;
+engineRPM=0;
+
+vehicleDamage=0;
+lastDamageImpactAt=0;
+
+engineRunning=false;
+engineStarting=false;
+engineStalled=false;
+
+engineStartTimer=0;
+engineStallTimer=0;
+
+shakeImpulse=0;
+
+if(damageSmokeGroup)damageSmokeGroup.visible=false;
+
+updateDamageReadout();
+
+throttle=throttleTarget=0;
+brake=brakeTarget=0;
+
+steeringAngle=steeringTarget=0;
+steeringPointerId=null;
+steeringLastPointerAngle=null;
+keyboardSteering.clear();
+
+clutchPos=clutchTarget=0;
+clutchPointers.clear();
+acceleratorPointers.clear();
+brakePointers.clear();
+touchRoles.clear();
+clutchKey=false;
+
+autoClutch=false;
+autoShifting=false;
+autoShiftTime=0;
+autoTarget=0;
+
+gear=0;
+gearOverride=null;
+gearOverrideTimer=0;
+grindTimer=0;
+
+knob.x=105;
+knob.y=GATE.NY;
+wheelSpinAngle=0;
+
+odometer=0;
+longAccelSmooth=latAccelSmooth=pitchAngle=rollAngle=0;
+
+spawnCarAtOrigin();
+
+renderControlUI();
+
+}
+
+async function loadCarModel(modelId){
+
+if(!MODEL_INFO[modelId])return;
+
+if(modelId===activeModelId&&loaded)return;
+
+const token=++modelLoadToken;
+
+const info=MODEL_INFO[modelId];
+
+loaded=false;
+
+carSelector.disabled=true;
+
+loading.classList.remove('done','failed');
+
+progressBar.style.width='0%';
+
+loadTitle.textContent=`Preparing ${
+info.title}
+…`;
+
+loadSub.textContent='Loading the car model from the models folder and setting up its individual wheel assemblies.';
+
+if(carPivot)scene.remove(carPivot);
+
+disposeCarModel(carRoot);
+
+carRoot=null;
+carPivot=null;
+carTilt=null;
+wheelRig=[];
+
+activeModelId=null;
+
+resetForModelChange();
+
+try{
+
+const blob=await getModelBlob(modelId);
+
+if(token!==modelLoadToken)return;
+
+let buffer;
+
+buffer=await blob.arrayBuffer();
+
+if(token!==modelLoadToken)return;
+
+progressBar.style.width='100%';
+
+loadTitle.textContent=`Loading ${
+info.title}
+…`;
+
+loadSub.textContent='Preparing materials, wheel rigs and the driving camera.';
+
+const loader=new GLTFLoader();
+
+const gltf=await new Promise((resolve,reject)=>loader.parse(buffer,'',resolve,reject));
+
+if(token!==modelLoadToken)return;
+
+carRoot=gltf.scene;
+
+scene.add(carRoot);
+
+carRoot.traverse(object=>{
+
+if(!object.isMesh)return;
+
+object.castShadow=false;
+
+object.receiveShadow=false;
+
+if(object.material){
+
+const materials=Array.isArray(object.material)?object.material:[object.material];
+
+for(const material of materials)if('envMapIntensity'in material)material.envMapIntensity=1.0;
+
+}
+
+}
+);
+
+prepareWheelRig(carRoot,modelId);
+
+/* Ferrari cockpit coordinates are authored in its source model space.
+   Porsche eye placement is computed after its model is aligned for driving. */
+if(modelId==='laferrari')setupCockpit(carRoot,modelId);
+
+setupDriving(carRoot,modelId);
+
+if(modelId==='porsche992')setupCockpit(carRoot,modelId);
+
+frameModel(carPivot);
+
+initialOffset.copy(initialCameraPosition).sub(initialTarget);
+
+camera.up.set(0,1,0);
+
+orbit.autoRotate=false;
+
+autoButton.classList.remove('active');
+
+autoButton.textContent='Auto rotate';
+
+setChase(true);
+
+activeModelId=modelId;
+
+progressBar.style.width='84%';
+loadTitle.textContent='Loading driving audio…';
+loadSub.textContent='Preparing engine, gearbox, tyre, braking and environmental sound layers.';
+carAudioLoadPromise=SND.setCar(modelId);
+await carAudioLoadPromise;
+
+carSelector.value=modelId;
+
+carTitle.textContent=info.title;
+
+document.getElementById('brandMark').textContent=modelId==='porsche992'?'P':'F';
+
+canvas.setAttribute('aria-label',`Interactive 3D ${
+info.title}
+ model`);
+
+document.title=`${
+info.title}
+ — 3D Inspector`;
+
+footerNote.textContent=info.footer;
+
+loaded=true;
+
+carSelector.disabled=false;
+
+loading.classList.add('done');
+
+renderControlUI();
+
+}
+catch(error){
+
+if(token!==modelLoadToken)return;
+
+console.error(`Could not load ${info.title}:`,error);
+
+if(carPivot)scene.remove(carPivot);
+
+else if(carRoot)scene.remove(carRoot);
+
+disposeCarModel(carRoot);
+
+carRoot=null;
+carPivot=null;
+carTilt=null;
+wheelRig=[];
+
+setFailure(error&&error.message?error.message:`The ${
+info.title}
+ model could not be loaded.`);
+
+}
+
+}
+
+function setupRenderer(){
+
+// Mobile MSAA can multiply the already expensive fill-rate cost of a 3D
+// driving scene. Phones use a scaled drawing buffer and no default MSAA;
+// desktop keeps antialiasing enabled.
+const mobileRenderer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+  || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+renderer=new THREE.WebGLRenderer({
+
+canvas,
+antialias:!mobileRenderer,
+alpha:false,
+powerPreference:'high-performance'
+}
+);
+
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.65));
+
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+
+renderer.toneMappingExposure=1.12;
+
+renderer.shadowMap.enabled=false;
+
+scene=new THREE.Scene();
+
+scene.background=new THREE.Color(0x111820);
+
+camera=new THREE.PerspectiveCamera(58,1,0.01,2200);
+
+camera.up.set(0,1,0);
+
+const hemi=new THREE.HemisphereLight(0xcbdcff,0x20232b,2.05);
+
+scene.add(hemi);
+
+const key=new THREE.DirectionalLight(0xfff0df,3.4);
+
+key.position.set(4.5,7,-4.5);
+
+key.castShadow=false;
+
+scene.add(key);
+
+scene.add(key.target);
+
+keyLight=key;
+
+const fill=new THREE.DirectionalLight(0x9dbdff,1.4);
+
+fill.position.set(-5,3,4);
+
+scene.add(fill);
+
+const rim=new THREE.DirectionalLight(0xffffff,1.6);
+
+rim.position.set(0,5,6);
+
+scene.add(rim);
+
+try{
+
+const pmrem=new THREE.PMREMGenerator(renderer);
+
+const room=new RoomEnvironment();
+
+environmentTarget=pmrem.fromScene(room,0.04);
+
+scene.environment=environmentTarget.texture;
+
+pmrem.dispose();
+
+}
+catch(err){
+
+console.warn('Studio environment could not be generated; using lights only.',err);
+
+}
+
+orbit=new OrbitControls(camera,canvas);
+
+orbit.enableDamping=true;
+
+orbit.dampingFactor=0.075;
+
+orbit.enablePan=true;
+
+orbit.minDistance=2.2;
+
+orbit.maxDistance=40;
+
+orbit.minPolarAngle=0.08;
+
+orbit.maxPolarAngle=Math.PI*0.49;
+
+orbit.autoRotate=false;
+
+orbit.autoRotateSpeed=1.0;
+
+orbit.addEventListener('start',()=>{
+orbitDragging=true;
+orbitDampingFrames=0;
+}
+);
+
+orbit.addEventListener('end',()=>{
+orbitDragging=false;
+orbitDampingFrames=24;
+}
+);
+
+}
+
+function prepareWheelRig(root,modelId){
+
+wheelRig = modelId==='porsche992'
+  ? preparePorscheWheelRig(root,status)
+  : prepareFerrariWheelRig(root,status);
+
+}
+
+function frameModel(root){
+
+root.updateMatrixWorld(true);
+
+const bounds=new THREE.Box3().setFromObject(root);
+
+bounds.getCenter(modelCenter);
+
+const size=bounds.getSize(new THREE.Vector3());
+
+const maxDim=Math.max(size.x,size.y,size.z);
+
+const distance=maxDim*1.55;
+
+orbit.target.copy(modelCenter);
+
+camera.position.set(modelCenter.x+distance*0.86,modelCenter.y+distance*0.48,modelCenter.z-distance*1.02);
+
+camera.near=0.1;
+
+camera.far=2500;
+
+camera.updateProjectionMatrix();
+
+orbit.update();
+
+initialCameraPosition.copy(camera.position);
+
+initialTarget.copy(orbit.target);
+
+}
+
+/** Spawn the local driver on the circuit start straight; retain the existing
+ * separated fallback positions for additional multiplayer participants. */
+function spawnCarAtOrigin(){
+  const slot = multiplayerSpawnSlot;
+  const column = slot < 0 ? 0 : slot % 2;
+  const row = slot < 0 ? 0 : Math.floor(slot / 2);
+  const spawn = circuitMap?.spawn;
+  const laneOffset = slot < 0 ? 0 : (column === 0 ? -1.5 : 1.5);
+  // Multiplayer grid offsets are expressed in the road's local frame, not
+  // world X/Z. This keeps every player's car on the asphalt even when the
+  // generated start straight approaches the start line at another heading.
+  const rowOffset = slot < 0 ? 0 : -row * 6;
+  const heading = spawn?.heading ?? 0;
+  const forwardX = Math.sin(heading);
+  const forwardZ = Math.cos(heading);
+  const rightX = Math.cos(heading);
+  const rightZ = -Math.sin(heading);
+  const x = spawn
+    ? spawn.x + rightX * laneOffset + forwardX * rowOffset
+    : (slot < 0 ? 0 : (column - 0.5) * 3.0);
+  const z = spawn
+    ? spawn.z + rightZ * laneOffset + forwardZ * rowOffset
+    : (slot < 0 ? 0 : row * -6);
+
+  carPos.set(x, 0, z);
+  carHeading = heading;
+
+  if (carPivot) {
+    carPivot.position.set(x, 0, z);
+    carPivot.rotation.y = heading;
+  }
+  publishTrackPlayerPosition();
+}
+
+function updateDamageReadout(){
+
+if(!damageValue)return;
+
+damageValue.textContent=`${
+Math.round(vehicleDamage)}
+%`;
+
+damageValue.dataset.level=vehicleDamage>=60?'danger':vehicleDamage>=25?'warning':'good';
+
+}
+
+function setupDamageSmoke(){
+
+if(damageSmokeGroup?.parent)damageSmokeGroup.parent.remove(damageSmokeGroup);
+
+damageSmokeParticles=[];
+
+if(!damageSmokeTexture){
+
+const canvas=document.createElement('canvas');
+
+canvas.width=canvas.height=64;
+
+const ctx=canvas.getContext('2d');
+
+const gradient=ctx.createRadialGradient(32,32,2,32,32,31);
+
+gradient.addColorStop(0,'rgba(45,48,50,0.76)');
+
+gradient.addColorStop(0.48,'rgba(52,55,57,0.42)');
+
+gradient.addColorStop(1,'rgba(55,58,60,0)');
+
+ctx.fillStyle=gradient;
+ctx.fillRect(0,0,64,64);
+
+damageSmokeTexture=new THREE.CanvasTexture(canvas);
+
+}
+
+damageSmokeGroup=new THREE.Group();
+
+damageSmokeGroup.name='Vehicle damage smoke';
+
+damageSmokeGroup.visible=false;
+
+for(let i=0;
+i<9;
+i++){
+
+const material=new THREE.SpriteMaterial({
+map:damageSmokeTexture,transparent:true,opacity:0,depthWrite:false,color:0xc6c9cb}
+);
+
+const sprite=new THREE.Sprite(material);
+
+sprite.position.set(0,1.1,-1.65);
+
+sprite.scale.set(0.65,0.8,1);
+
+damageSmokeGroup.add(sprite);
+
+damageSmokeParticles.push({
+sprite,phase:i/9}
+);
+
+}
+
+carPivot.add(damageSmokeGroup);
+
+}
+
+function updateDamageVisuals(time){
+
+if(!damageSmokeGroup)return;
+
+const severity=clamp((vehicleDamage-18)/70,0,0.68);
+
+damageSmokeGroup.visible=severity>0.005;
+
+for(const particle of damageSmokeParticles){
+
+const life=((time*0.00022+particle.phase)%1);
+
+const drift=Math.sin(time*0.0007+particle.phase*8)*(0.22+life*0.34);
+
+particle.sprite.position.set(drift,1.05+life*2.25,-1.75-life*0.38);
+
+const scale=0.52+life*(1.1+severity*0.55);
+
+particle.sprite.scale.set(scale,scale*1.15,1);
+
+particle.sprite.material.opacity=severity*(1-life)*(0.58+0.12*Math.sin(time*0.003+particle.phase*5));
+
+}
+
+}
+
+function projectedModelLength(root,direction){
+
+root.updateMatrixWorld(true);
+
+const rootInverse=root.matrixWorld.clone().invert();
+
+let min=Infinity,max=-Infinity;
+
+const p=new THREE.Vector3();
+
+root.traverse(object=>{
+
+if(!object.isMesh||!object.geometry||!object.geometry.attributes.position)return;
+
+const attr=object.geometry.attributes.position;
+
+const step=Math.max(1,Math.floor(attr.count/2200));
+
+for(let i=0;
+i<attr.count;
+i+=step){
+
+p.fromBufferAttribute(attr,i).applyMatrix4(object.matrixWorld).applyMatrix4(rootInverse);
+
+const d=p.dot(direction);
+
+if(d<min)min=d;
+
+if(d>max)max=d;
+
+}
+
+}
+);
+
+return Number.isFinite(min)&&Number.isFinite(max)?max-min:0;
+
+}
+
+function setupDriving(root,modelId){
+
+root.updateMatrixWorld(true);
+
+const fwd=new THREE.Vector3(0,0,1);
+
+const fp=new THREE.Vector3(),rp=new THREE.Vector3();
+
+let nf=0,nr=0;
+
+for(const w of wheelRig){
+
+if(w.front){
+fp.add(w.mount.position);
+nf++;
+}
+else{
+rp.add(w.mount.position);
+nr++;
+}
+
+}
+
+const box0=new THREE.Box3().setFromObject(root);
+
+const size0=box0.getSize(new THREE.Vector3());
+
+if(nf&&nr){
+
+fp.divideScalar(nf);
+rp.divideScalar(nr);
+
+fwd.copy(fp).sub(rp);
+
+}
+else if(size0.x>size0.z)fwd.set(1,0,0);
+
+fwd.y=0;
+
+if(fwd.lengthSq()<1e-8)fwd.set(0,0,1);
+
+fwd.normalize();
+
+const length0=projectedModelLength(root,fwd)||(Math.abs(fwd.x)*size0.x+Math.abs(fwd.z)*size0.z);
+
+const targetLength=modelId==='porsche992'?4.62:4.70;
+
+let s=length0>0?targetLength/length0:1;
+
+if(Math.abs(s-1)<0.06)s=1;
+
+carPivot=new THREE.Group();
+
+carTilt=new THREE.Group();
+
+scene.remove(root);
+
+scene.add(carPivot);
+
+carPivot.add(carTilt);
+
+carTilt.add(root);
+
+root.quaternion.setFromUnitVectors(fwd,new THREE.Vector3(0,0,1));
+
+root.scale.setScalar(s);
+
+root.position.set(0,0,0);
+
+carPivot.updateMatrixWorld(true);
+
+const b=new THREE.Box3().setFromObject(root);
+
+const ctr=b.getCenter(new THREE.Vector3());
+
+root.position.set(-ctr.x,-b.min.y+0.004,-ctr.z);
+
+carPivot.updateMatrixWorld(true);
+
+setupDamageSmoke();
+
+const fW=new THREE.Vector3(),rW=new THREE.Vector3(),tmp=new THREE.Vector3();
+
+let radSum=0;
+
+for(const w of wheelRig){
+
+w.mount.getWorldPosition(tmp);
+
+(w.front?fW:rW).add(tmp);
+
+const wb=new THREE.Box3().setFromObject(w.spinPivot);
+
+radSum+=(wb.max.y-wb.min.y)/2;
+
+}
+
+if(nf&&nr){
+
+fW.divideScalar(nf);
+rW.divideScalar(nr);
+
+wheelBase=clamp(Math.hypot(fW.x-rW.x,fW.z-rW.z),1.8,4);
+
+}
+
+if(wheelRig.length)wheelRadius=clamp(radSum/wheelRig.length,0.25,0.6);
+
+spawnCarAtOrigin();
+
+}
+
+async function getRemoteCarTemplate(modelId){
+
+const id=modelId==='porsche992'?'porsche992':'laferrari';
+
+if(remoteTemplateCache.has(id))return remoteTemplateCache.get(id);
+
+const promise=(async()=>{
+
+const blob=await getModelBlob(id);
+
+if(!loaded)throw new Error('Remote car preparation deferred until the local vehicle finishes loading.');
+
+const loader=new GLTFLoader();
+
+const modelBuffer=await blob.arrayBuffer();
+
+const gltf=await new Promise((resolve,reject)=>loader.parse(modelBuffer,'',resolve,reject));
+
+const root=gltf.scene;
+
+root.traverse(object=>{
+
+if(!object.isMesh)return;
+
+object.castShadow=false;
+
+object.receiveShadow=false;
+
+}
+);
+
+const savedRig=wheelRig;
+
+const savedStatus=status?.textContent||'';
+
+let remoteWheels=[];
+
+wheelRig=[];
+
+try{
+
+prepareWheelRig(root,id);
+
+remoteWheels=wheelRig.slice();
+
+}
+finally{
+
+wheelRig=savedRig;
+
+if(status)status.textContent=savedStatus;
+
+}
+
+const forward=new THREE.Vector3(0,0,1);
+
+const frontAvg=new THREE.Vector3();
+
+const rearAvg=new THREE.Vector3();
+
+let frontCount=0,rearCount=0;
+
+for(const wheel of remoteWheels){
+
+if(wheel.front){
+frontAvg.add(wheel.mount.position);
+frontCount++;
+}
+
+else{
+rearAvg.add(wheel.mount.position);
+rearCount++;
+}
+
+}
+
+const originalBounds=new THREE.Box3().setFromObject(root);
+
+const originalSize=originalBounds.getSize(new THREE.Vector3());
+
+if(frontCount&&rearCount){
+
+forward.copy(frontAvg.divideScalar(frontCount).sub(rearAvg.divideScalar(rearCount)));
+
+}
+else if(originalSize.x>originalSize.z)forward.set(1,0,0);
+
+forward.y=0;
+
+if(forward.lengthSq()<1e-8)forward.set(0,0,1);
+
+forward.normalize();
+
+const targetLength=id==='porsche992'?4.62:4.70;
+
+const measuredLength=projectedModelLength(root,forward)||(Math.abs(forward.x)*originalSize.x+Math.abs(forward.z)*originalSize.z);
+
+const scale=measuredLength>0?targetLength/measuredLength:1;
+
+const wrapper=new THREE.Group();
+
+const tilt=new THREE.Group();
+
+wrapper.add(tilt);
+
+tilt.add(root);
+
+root.quaternion.setFromUnitVectors(forward,new THREE.Vector3(0,0,1));
+
+root.scale.setScalar(scale);
+
+root.position.set(0,0,0);
+
+wrapper.updateMatrixWorld(true);
+
+const bounds=new THREE.Box3().setFromObject(root);
+
+const center=bounds.getCenter(new THREE.Vector3());
+
+root.position.set(-center.x,-bounds.min.y+0.004,-center.z);
+
+wrapper.updateMatrixWorld(true);
+
+const wheelDescriptors=remoteWheels.map(wheel=>({
+
+front:Boolean(wheel.front),
+mountName:wheel.mount.name,
+steerName:wheel.steerPivot.name,
+spinName:wheel.spinPivot.name,
+rotorName:wheel.rotorPivot?.name||null,
+modelType:id
+}
+));
+
+return{
+wrapper,wheelDescriptors,modelId:id}
+;
+
+}
+)();
+
+remoteTemplateCache.set(id,promise);
+
+try{
+return await promise;
+}
+
+catch(error){
+remoteTemplateCache.delete(id);
+throw error;
+}
+
+}
+
+function makeRemoteNameTag(name,color){
+
+const canvasTag=document.createElement('canvas');
+
+canvasTag.width=512;
+canvasTag.height=112;
+
+const ctx=canvasTag.getContext('2d');
+
+if(!ctx)return null;
+
+ctx.clearRect(0,0,canvasTag.width,canvasTag.height);
+
+ctx.fillStyle='rgba(7, 11, 17, 0.82)';
+
+ctx.beginPath();
+
+ctx.roundRect(8,8,496,96,28);
+
+ctx.fill();
+
+ctx.strokeStyle=color||'#45b6a4';
+
+ctx.lineWidth=7;
+
+ctx.stroke();
+
+ctx.fillStyle='#f7f9fc';
+
+ctx.font='800 48px system-ui, sans-serif';
+
+ctx.textAlign='center';
+
+ctx.textBaseline='middle';
+
+const cleanName=String(name||'Driver').slice(0,22);
+
+ctx.fillText(cleanName,256,57,450);
+
+const texture=new THREE.CanvasTexture(canvasTag);
+
+texture.colorSpace=THREE.SRGBColorSpace;
+
+const material=new THREE.SpriteMaterial({
+map:texture,transparent:true,depthTest:false,sizeAttenuation:true}
+);
+
+const sprite=new THREE.Sprite(material);
+
+sprite.scale.set(3.1,0.68,1);
+
+sprite.position.set(0,2.65,0);
+
+sprite.renderOrder=4;
+
+return sprite;
+
+}
+
+function removeRemoteCar(userId){
+
+const view=remoteCarViews.get(userId);
+
+if(!view)return;
+
+if(view.group.parent)view.group.parent.remove(view.group);
+
+if(view.nameTag){
+
+view.nameTag.material?.map?.dispose();
+
+view.nameTag.material?.dispose();
+
+}
+
+for(const item of view.smokeSprites||[])item.sprite.material?.dispose();
+
+remoteCarViews.delete(userId);
+
+}
+
+async function ensureRemoteCar(userId,profile){
+
+if(!userId||!scene||!loaded||userId===mpClient?.userId)return;
+
+const modelId=profile?.modelId==='porsche992'?'porsche992':'laferrari';
+
+const displayName=String(profile?.name||'Driver').slice(0,22);
+
+const color=/^#[0-9a-f]{6}$/i.test(profile?.color||'')?profile.color:'#45b6a4';
+
+const existing=remoteCarViews.get(userId);
+
+if(existing&&existing.modelId===modelId){
+
+if(existing.name!==displayName||existing.color!==color){
+
+if(existing.nameTag){
+
+existing.group.remove(existing.nameTag);
+
+existing.nameTag.material?.map?.dispose();
+
+existing.nameTag.material?.dispose();
+
+}
+
+existing.nameTag=makeRemoteNameTag(displayName,color);
+
+if(existing.nameTag)existing.group.add(existing.nameTag);
+
+existing.name=displayName;
+
+existing.color=color;
+
+}
+
+return;
+
+}
+
+const pending=pendingRemoteBuilds.get(userId);
+
+if(pending===modelId)return;
+
+pendingRemoteBuilds.set(userId,modelId);
+
+try{
+
+const template=await getRemoteCarTemplate(modelId);
+
+const latestProfile=remoteProfiles[userId];
+
+if(!latestProfile||(mpClient&&userId===mpClient.userId))return;
+
+if((latestProfile.modelId==='porsche992'?'porsche992':'laferrari')!==modelId)return;
+
+// A profile can change while the model is loading; use the newest name/color.
+const latestName=String(latestProfile.name||'Driver').slice(0,22);
+const latestColor=/^#[0-9a-f]{6}$/i.test(latestProfile.color||'')?latestProfile.color:'#45b6a4';
+
+removeRemoteCar(userId);
+
+const group=template.wrapper.clone(true);
+
+group.position.set(0,0,0);
+
+group.rotation.set(0,0,0);
+
+const tilt=group.children[0];
+
+const wheels=template.wheelDescriptors.map(descriptor=>({
+
+...descriptor,
+steerPivot:group.getObjectByName(descriptor.steerName),
+spinPivot:group.getObjectByName(descriptor.spinName),
+rotorPivot:descriptor.rotorName?group.getObjectByName(descriptor.rotorName):null
+}
+)).filter(wheel=>wheel.steerPivot&&wheel.spinPivot);
+
+const nameTag=makeRemoteNameTag(latestName,latestColor);
+
+if(nameTag)group.add(nameTag);
+
+const smoke=new THREE.Group();
+
+const smokeSprites=[];
+
+if(damageSmokeTexture){
+
+for(let i=0;
+i<5;
+i++){
+
+const sprite=new THREE.Sprite(new THREE.SpriteMaterial({
+map:damageSmokeTexture,transparent:true,opacity:0,depthWrite:false,color:0xc6c9cb}
+));
+
+sprite.scale.set(0.6,0.72,1);
+
+smoke.add(sprite);
+smokeSprites.push({
+sprite,phase:i/5}
+);
+
+}
+
+group.add(smoke);
+
+}
+
+scene.add(group);
+
+remoteCarViews.set(userId,{
+group,tilt,wheels,modelId,name:latestName,color:latestColor,nameTag,smoke,smokeSprites,
+}
+);
+
+}
+catch(error){
+
+console.warn(`Could not prepare remote ${
+modelId}
+ model:`,error);
+
+}
+finally{
+
+if(pendingRemoteBuilds.get(userId)===modelId)pendingRemoteBuilds.delete(userId);
+
+}
+
+}
+
+function syncRemoteProfiles(profiles,selfId){
+
+remoteProfiles=profiles||{
+}
+;
+
+for(const userId of[...remoteCarViews.keys()]){
+
+if(userId===selfId||!Object.prototype.hasOwnProperty.call(remoteProfiles,userId))removeRemoteCar(userId);
+
+}
+
+for(const[userId,profile]of Object.entries(remoteProfiles)){
+
+if(userId!==selfId)ensureRemoteCar(userId,profile);
+
+}
+
+renderMultiplayerRoster();
+
+}
+
+function updateRemoteCars(remoteStates){
+
+const seen=new Set();
+
+for(const remote of remoteStates||[]){
+
+const userId=remote.userId;
+
+if(!userId||userId===mpClient?.userId)continue;
+
+seen.add(userId);
+
+const profile=remote.profile||remoteProfiles[userId]||{
+name:'Driver',modelId:'laferrari',color:'#45b6a4'}
+;
+
+const view=remoteCarViews.get(userId);
+
+if(!view||view.modelId!==(profile.modelId==='porsche992'?'porsche992':'laferrari')){
+
+ensureRemoteCar(userId,profile);
+
+continue;
+
+}
+
+const state=remote.state;
+
+view.group.visible=!remote.stale;
+
+if(remote.stale)continue;
+
+view.group.position.set(state.x,0,state.z);
+
+view.group.rotation.y=state.heading;
+
+if(view.tilt)view.tilt.rotation.set(state.pitch||0,0,state.roll||0);
+
+if(view.smoke){
+
+const severity=clamp(((state.damage||0)-18)/70,0,0.58);
+
+view.smoke.visible=severity>0.005;
+
+for(const particle of view.smokeSprites||[]){
+
+const life=((performance.now()*0.00022+particle.phase)%1);
+
+particle.sprite.position.set(Math.sin(performance.now()*0.0007+particle.phase*8)*(0.22+life*0.34),
+1.05+life*2.25,-1.75-life*0.38);
+
+const scale=0.52+life*(1.1+severity*0.55);
+
+particle.sprite.scale.set(scale,scale*1.15,1);
+
+particle.sprite.material.opacity=severity*(1-life)*0.58;
+
+}
+
+}
+
+const roadAngle=THREE.MathUtils.degToRad((state.steering/STEERING_WHEEL_LIMIT)*STEERING_ROAD_MAX_DEG);
+
+for(const wheel of view.wheels){
+
+if(wheel.modelType==='porsche992'){
+
+wheel.steerPivot.rotation.set(0,wheel.front?-roadAngle:0,0);
+
+}
+else{
+
+wheel.steerPivot.rotation.set(0,0,wheel.front?-roadAngle:0);
+
+}
+
+wheel.spinPivot.rotation.set(state.wheelSpin||0,0,0);
+
+if(wheel.rotorPivot)wheel.rotorPivot.rotation.set(state.wheelSpin||0,0,0);
+
+}
+
+}
+
+for(const[userId,view]of remoteCarViews){
+
+if(!seen.has(userId))view.group.visible=false;
+
+}
+
+const mapDrivers=[];
+for(const remote of remoteStates||[]){
+  if(!remote||remote.stale||!remote.state||remote.userId===mpClient?.userId)continue;
+  const profile=remote.profile||remoteProfiles[remote.userId]||{};
+  mapDrivers.push({id:remote.userId,x:remote.state.x,z:remote.state.z,heading:remote.state.heading||0,name:profile.name||'Driver',color:profile.color||'#ff4d5e'});
+}
+window.dispatchEvent(new CustomEvent('simulator:remote-positions',{detail:{drivers:mapDrivers}}));
+
+}
+
+function resetCameraBehindCar(){
+
+const off=initialOffset.clone().applyAxisAngle(UP,carHeading);
+
+orbit.target.set(carPos.x,initialTarget.y,carPos.z);
+
+camera.position.copy(orbit.target).add(off);
+
+camera.up.set(0,1,0);
+
+orbit.update();
+
+}
+
+function setChase(on){
+
+chaseCam=on;
+
+const btn=document.getElementById('chaseCam');
+
+if(btn)btn.classList.toggle('active',on);
+
+}
+
+function resetCar(){
+
+vehicleSpeed=0;
+prevSpeed=0;
+odometer=0;
+
+vehicleDamage=0;
+lastDamageImpactAt=0;
+
+if(damageSmokeGroup)damageSmokeGroup.visible=false;
+
+updateDamageReadout();
+
+longAccelSmooth=0;
+latAccelSmooth=0;
+
+releaseDriveInputs();
+
+throttle=throttleTarget=0;
+
+brake=brakeTarget=0;
+
+steeringAngle=steeringTarget=0;
+
+steeringPointerId=null;
+steeringLastPointerAngle=null;
+
+keyboardSteering.clear();
+
+clutchPos=clutchTarget=0;
+clutchKey=false;
+
+clutchPointers.clear();
+acceleratorPointers.clear();
+brakePointers.clear();
+touchRoles.clear();
+
+autoClutch=false;
+autoShifting=false;
+autoShiftTime=0;
+autoTarget=0;
+
+gear=0;
+gearOverride=null;
+gearOverrideTimer=0;
+grindTimer=0;
+
+knob.x=105;
+knob.y=GATE.NY;
+
+spawnCarAtOrigin();
+
+if(orbit){
+resetCameraBehindCar();
+setChase(true);
+}
+
+renderControlUI();
+
+}
+
+function updateMotion(dt){
+
+if(!carPivot)return;
+
+const prevX=carPos.x,prevZ=carPos.z;
+
+const v=vehicleSpeed;
+
+const road=THREE.MathUtils.degToRad((steeringAngle/STEERING_WHEEL_LIMIT)*STEERING_ROAD_MAX_DEG);
+
+let yawRate=-(v/wheelBase)*Math.tan(road);
+
+const lim=11/Math.max(Math.abs(v),1);
+
+yawRate=clamp(yawRate,-lim,lim);
+
+currentYawRate=yawRate;
+
+carHeading+=yawRate*dt*0.5;
+
+carPos.x+=Math.sin(carHeading)*v*dt;
+carPos.z+=Math.cos(carHeading)*v*dt;
+
+carHeading+=yawRate*dt*0.5;
+
+// The GLB guardrails are backed by this driveable-corridor constraint. The
+// vehicle centre cannot cross the track edge even at high speed.
+if(circuitMap){
+  const boundary=circuitMap.constrainPosition(carPos.x,carPos.z);
+  if(boundary.blocked){
+    carPos.x=boundary.x;
+    carPos.z=boundary.z;
+    vehicleSpeed*=0.62;
+    if(Math.abs(vehicleSpeed)<0.35)vehicleSpeed=0;
+  }
+}
+
+// Modular track parts register their measured panel/pole boxes when they are
+// assembled into a driveable circuit. The swept vehicle footprint check uses
+// a compact body rectangle and the actual vertical range of each object, so
+// the car can pass beneath an overhead start-light bar but cannot pass through
+// the barricade's upright panel or the signal support poles.
+const componentBoundary=resolveRegisteredTrackComponentCollisions({
+  position:{x:carPos.x,z:carPos.z},
+  previousPosition:{x:prevX,z:prevZ},
+  heading:carHeading,
+  halfWidth:0.98,
+  halfLength:2.2,
+  bottom:0.04,
+  height:1.5,
+  sweepStep:0.18,
+  padding:0.015
+});
+if(componentBoundary.blocked){
+  carPos.x=componentBoundary.x;
+  carPos.z=componentBoundary.z;
+  vehicleSpeed*=0.48;
+  if(Math.abs(vehicleSpeed)<0.4)vehicleSpeed=0;
+}
+
+odometer+=Math.hypot(carPos.x-prevX,carPos.z-prevZ);
+
+const aLong=dt>0?(v-prevSpeed)/dt:0;
+
+prevSpeed=v;
+
+longAccelSmooth=smooth(longAccelSmooth,aLong,6,dt);
+
+latAccelSmooth=smooth(latAccelSmooth,-v*yawRate,6,dt);
+
+pitchAngle=clamp(-longAccelSmooth*0.0035,-0.04,0.04);
+
+rollAngle=clamp(-latAccelSmooth*0.003,-0.05,0.05);
+
+const worldY=0;
+
+carPivot.position.set(carPos.x,worldY,carPos.z);
+
+carPivot.rotation.y=carHeading;
+
+carTilt.rotation.set(pitchAngle,0,rollAngle);
+
+const dx=carPos.x-prevX,dz=carPos.z-prevZ;
+
+camera.position.x+=dx;
+camera.position.z+=dz;
+
+orbit.target.x+=dx;
+orbit.target.z+=dz;
+
+const spd=Math.abs(v);
+
+if(chaseCam&&!orbitDragging&&!orbit.autoRotate){
+
+const gain=clamp(spd/10,0,1);
+
+if(gain>0.02){
+
+const ox=camera.position.x-orbit.target.x,oz=camera.position.z-orbit.target.z;
+
+const cur=Math.atan2(ox,oz);
+
+let diff=carHeading+Math.PI-cur;
+
+diff=Math.atan2(Math.sin(diff),Math.cos(diff));
+
+const a=diff*(1-Math.exp(-2.6*gain*dt));
+
+const cs=Math.cos(a),sn=Math.sin(a);
+
+camera.position.x=orbit.target.x+ox*cs+oz*sn;
+
+camera.position.z=orbit.target.z-ox*sn+oz*cs;
+
+}
+
+// The chase position can move around the car as its heading changes. Keep
+// the camera's viewing direction locked to the live vehicle target as well;
+// otherwise the car drifts sideways across the screen during a turn.
+camera.lookAt(orbit.target);
+
+}
+
+const wantFov=cockpit&&cockpit.active?65+clamp(spd/83,0,1)*7:37+clamp(spd/83,0,1)*16;
+
+if(Math.abs(camera.fov-wantFov)>0.05){
+
+camera.fov=smooth(camera.fov,wantFov,3,dt);
+
+camera.updateProjectionMatrix();
+
+}
+
+}
+
+function setRange(r){
+
+if(!['D','N','R'].includes(r))return;
+
+autoRange=r;
+
+const b=document.getElementById('rangeBtn');
+
+if(b)b.textContent='Range: '+r;
+
+for(const button of document.querySelectorAll('[data-auto-range]')){
+  const active=button.dataset.autoRange===r;
+  button.classList.toggle('active',active);
+  button.setAttribute('aria-pressed',String(active));
+}
+
+}
+
+function autoPickGear(){
+
+const kmh=Math.abs(vehicleSpeed)*3.6;
+
+if(autoRange==='N')return 0;
+
+// Do not engage reverse while still rolling forwards, or drive while still
+// rolling backwards. Hold the current gear (or neutral) until nearly stopped.
+if(autoRange==='R'&&vehicleSpeed>AUTO_RANGE_CHANGE_SPEED)return gear>0?gear:0;
+if(autoRange==='D'&&vehicleSpeed<-AUTO_RANGE_CHANGE_SPEED)return gear<0?gear:0;
+if(autoRange==='R')return -1;
+
+if(gear<0&&vehicleSpeed<-AUTO_RANGE_CHANGE_SPEED)return gear;
+
+let g=gear;
+
+if(g<=0){
+g=1;
+while(g<6&&kmh>KMH_PER_KRPM[g]*7.0)g++;
+return g;
+}
+
+if(g<6&&kmh>KMH_PER_KRPM[g]*7.6)g++;
+
+else if(g>1&&kmh<KMH_PER_KRPM[g-1]*5.2)g--;
+
+return g;
+
+}
+
+function updateAuto(dt){
+
+if(!autoGear){
+autoClutch=false;
+autoShifting=false;
+return;
+}
+
+if(!engineRunning||engineStalled){
+autoClutch=false;
+autoShifting=false;
+return;
+}
+
+if(autoShifting){
+
+autoShiftTime+=dt;
+
+autoClutch=true;
+
+if(clutchPos>60&&gear!==autoTarget&&!gearOverride)requestGear(autoTarget);
+
+if((gear===autoTarget&&autoShiftTime>0.25)||autoShiftTime>1.1){
+autoShifting=false;
+autoClutch=false;
+}
+
+return;
+
+}
+
+autoClutch=false;
+
+const want=autoPickGear();
+
+if(want!==gear){
+autoShifting=true;
+autoShiftTime=0;
+autoTarget=want;
+autoClutch=true;
+}
+
+}
+
+function applyWheelRotations(){
+
+const roadAngle=THREE.MathUtils.degToRad((steeringAngle/STEERING_WHEEL_LIMIT)*STEERING_ROAD_MAX_DEG);
+
+for(const wheel of wheelRig){
+
+if(wheel.modelType==='porsche992'){
+
+const steerAxis=wheel.steerAxis||new THREE.Vector3(0,1,0);
+wheelSteerQuaternion.setFromAxisAngle(steerAxis,wheel.front?-roadAngle:0);
+wheel.steerPivot.quaternion.copy(wheelSteerQuaternion);
+
+const spinAxis=wheel.spinAxis||new THREE.Vector3(1,0,0);
+wheelSpinQuaternion.setFromAxisAngle(spinAxis,wheelSpinAngle);
+wheel.spinPivot.quaternion.copy(wheelSpinQuaternion);
+
+}
+else{
+
+wheel.steerPivot.rotation.set(0,0,wheel.front?-roadAngle:0);
+wheelSpinQuaternion.setFromAxisAngle(wheelSpinAxis,wheelSpinAngle);
+wheel.spinPivot.quaternion.copy(wheelSpinQuaternion);
+if(wheel.rotorPivot)wheel.rotorPivot.quaternion.copy(wheelSpinQuaternion);
+
+}
+
+}
+
+}
+
+function renderControlUI(){
+
+steeringWheel.style.transform=`rotate(${
+steeringAngle}
+deg)`;
+
+steeringWheel.setAttribute('aria-valuenow',String(Math.round(steeringAngle)));
+
+steerValue.textContent=`${
+Math.round(steeringAngle)}
+°`;
+
+accelerator.style.setProperty('--throttle',`${
+throttle.toFixed(0)}
+%`);
+
+accelerator.classList.toggle('pressed',throttleTarget>0);
+
+accelerator.setAttribute('aria-pressed',throttleTarget>0?'true':'false');
+
+throttleValue.textContent=`${
+Math.round(throttle)}
+%`;
+
+brakePedal.style.setProperty('--brake',`${
+brake.toFixed(0)}
+%`);
+
+brakePedal.classList.toggle('pressed',brakeTarget>0);
+
+brakePedal.setAttribute('aria-pressed',brakeTarget>0?'true':'false');
+
+brakeValue.textContent=`${
+Math.round(brake)}
+%`;
+
+const speedKmh=Math.min(300,Math.abs(vehicleSpeed)*3.6);
+
+speedValue.textContent=`${
+Math.round(speedKmh)}
+ km/h`;
+
+updateDamageReadout();
+
+rpmValue.textContent=engineStarting?'STARTING':engineStalled?'STALLED':engineRunning?`${
+Math.round(engineRPM).toLocaleString()}
+ RPM`:'ENGINE OFF';
+
+rpmValue.style.color=engineStarting?'#ffd08a':engineStalled?'#ff7777':!engineRunning?'#aeb9c8':engineRPM>8200?'#ff6b6b':'#7ed8b3';
+
+const gl=gearLabel(gear);
+
+gearValue.textContent=autoGear&&gear>0?'D'+gl:gl;
+
+knobLabel.textContent=gl;
+
+gearKnob.setAttribute('transform',`translate(${
+knob.x.toFixed(1)}
+ ${
+knob.y.toFixed(1)}
+)`);
+
+gearBox.classList.toggle('grind',grindTimer>0);
+if(gearPod&&gearPod.dataset.engineRunning!==String(engineRunning)){
+gearPod.dataset.engineRunning=String(engineRunning);
+}
+
+clutchPedal.style.setProperty('--clutch',`${
+clutchPos.toFixed(0)}
+%`);
+
+clutchPedal.classList.toggle('pressed',clutchTarget>4);
+
+clutchPedal.setAttribute('aria-pressed',clutchTarget>4?'true':'false');
+
+clutchPedal.setAttribute('aria-label','Press and hold clutch; slide finger upward to release gradually');
+
+const clutchCaption=clutchPedal.closest('.pedal-column')?.querySelector('.control-caption');
+
+if(clutchCaption)clutchCaption.textContent=isTouchDevice?'HOLD + SLIDE UP':'CLUTCH';
+
+clutchValue.textContent=`${
+Math.round(clutchPos)}
+%`;
+
+distValue.textContent=odometer<1000?`${
+Math.round(odometer)}
+ m`:`${
+(odometer/1000).toFixed(2)}
+ km`;
+
+const audioCanStart=typeof SND==='undefined'||SND.canStart();
+
+const engineStartKeyLabel=formatKeyboardCode(getBoundKeyCode('startEngine'));
+const clutchKeyLabel=formatKeyboardCode(getBoundKeyCode('clutch'));
+const engineStartHelp=`Hold ${clutchKeyLabel} while pressing ${engineStartKeyLabel}, or hold the on-screen clutch and tap to start.`;
+const engineButtonLabel=engineStarting?'Starting…':engineRunning?'Engine: ON':!audioCanStart?'Audio loading…':engineStalled?`Restart engine (${engineStartKeyLabel})`:`Start engine (${engineStartKeyLabel})`;
+
+if(startEngineButton){
+
+startEngineButton.title=engineStartHelp;
+startEngineButton.disabled=!loaded||engineStarting||engineRunning||!audioCanStart;
+
+startEngineButton.textContent=engineButtonLabel;
+
+startEngineButton.classList.toggle('active',engineRunning);
+
+}
+
+if(startEngineDriveButton){
+
+startEngineDriveButton.title=engineStartHelp;
+startEngineDriveButton.disabled=!loaded||engineStarting||engineRunning||!audioCanStart;
+
+startEngineDriveButton.textContent=engineButtonLabel;
+
+startEngineDriveButton.classList.toggle('active',engineRunning);
+
+startEngineDriveButton.hidden=engineRunning;
+
+}
+
+if(engineStarting){
+
+driveMsg.textContent=isTouchDevice
+?'STARTING ENGINE — KEEP HOLDING THE CLUTCH'
+:'STARTING ENGINE — KEEP THE CLUTCH FULLY PRESSED';
+
+driveMsg.className='drive-msg show warn';
+
+}
+
+else if(engineStalled){
+
+driveMsg.textContent=isTouchDevice
+?'ENGINE STALLED — HOLD CLUTCH + TAP RESTART ENGINE'
+:`ENGINE STALLED — HOLD CLUTCH FULLY + PRESS ${engineStartKeyLabel} / START ENGINE`;
+
+driveMsg.className='drive-msg show danger';
+
+}
+
+else if(!engineRunning){
+
+driveMsg.textContent=isTouchDevice
+?'ENGINE OFF — HOLD CLUTCH WITH ONE FINGER + TAP START WITH ANOTHER'
+:`ENGINE OFF — HOLD CLUTCH FULLY + PRESS ${engineStartKeyLabel} / START ENGINE`;
+
+driveMsg.className='drive-msg show warn';
+
+}
+
+else if(grindTimer>0){
+driveMsg.textContent='PRESS CLUTCH FULLY TO SHIFT';
+driveMsg.className='drive-msg show danger';
+}
+
+else if(!autoGear&&gear===0&&throttle>25&&Math.abs(vehicleSpeed)<0.5){
+driveMsg.textContent='NEUTRAL — HOLD CLUTCH, SELECT GEAR 1, THEN RELEASE GRADUALLY + ACCEL';
+driveMsg.className='drive-msg show warn';
+}
+
+else driveMsg.className='drive-msg';
+
+}
+
+function clutchIsCommanded(){
+
+return clutchKey||autoClutch||Array.from(clutchPointers.values()).some(pointer=>pointer.target>=85);
+
+}
+
+function requestEngineStart(){
+
+if(engineRunning||engineStarting)return;
+
+if(!clutchIsCommanded()){
+
+driveMsg.textContent='HOLD THE CLUTCH FULLY DOWN BEFORE STARTING';
+
+driveMsg.className='drive-msg show danger';
+
+triggerFeedback(0.22,[18]);
+
+return;
+
+}
+
+if(typeof SND!=='undefined'&&!SND.canStart()){
+
+driveMsg.textContent='AUDIO IS STILL PREPARING — TRY AGAIN IN A MOMENT';
+
+driveMsg.className='drive-msg show warn';
+
+return;
+
+}
+
+const restarting=engineStalled;
+
+engineStarting=true;
+
+engineStartTimer=restarting?1.75:2.35;
+
+engineStartTimer=Math.max(0.5,engineStartTimer);
+
+if(typeof SND!=='undefined')SND.startEngine(restarting?'restart':'cold');
+
+triggerFeedback(0.18,[12,22,12]);
+
+renderControlUI();
+
+}
+
+const SND=(()=>{
+
+const MIX={
+master:0.78,engine:0.88,load:0.14,overrun:0.24,gearbox:0.38,whine:0.16,
+brakes:0.30,tyres:0.25,skid:0.32,wind:0.16,oneShot:0.78}
+;
+
+const RPM_LAYERS=[
+['Engine_Idle_Loop',1000],['Engine_Low_RPM_Loop',2600],['Engine_Mid_RPM_Loop',4600],
+['Engine_High_RPM_Loop',6800],['Engine_Redline_Maximum_RPM_Loop',8800]
+];
+
+const PACK_OF=id=>(id==='porsche992'?'p':'f');
+
+let ctx=null,bus=null,master=null,manifest=null;
+
+let enabled=true,unlocked=false,started=false,ready=false;
+
+let token=0,carId=null;
+
+const decoded={
+}
+;
+
+let buffers={
+}
+,loops={
+}
+,lastPlay={
+}
+,oneShotTrim={
+}
+;
+
+let engineLevel=0,startGate=Infinity,prevAlive=false,prevGear=0,clutchDown=false;
+
+let prevTT=0,prevLong=0,prevKmh=0,prevBrake=0,prevLat=0,popTimer=0,sweepCool=0,biteCool=0;
+
+let pendingStartKind=null,audioFailed=false;
+
+const btn=()=>document.getElementById('soundBtn');
+
+const sstep=(a,b,x)=>{
+const t=clamp((x-a)/(b-a),0,1);
+return t*t*(3-2*t);
+}
+;
+
+const bell=(a,b,c,d,x)=>Math.min(sstep(a,b,x),1-sstep(c,d,x));
+
+function refreshButton(){
+
+const b=btn();
+if(!b)return;
+
+b.textContent=!enabled?'Sound: OFF':(unlocked?'Sound: ON':'Sound: tap to start');
+
+b.classList.toggle('active',enabled&&unlocked);
+
+}
+
+function ensureContext(){
+
+if(ctx)return true;
+
+const AC=window.AudioContext||window.webkitAudioContext;
+
+if(!AC)return false;
+
+try{
+ctx=new AC();
+}
+catch(error){
+console.warn('AudioContext is unavailable:',error);
+return false;
+}
+
+const comp=ctx.createDynamicsCompressor();
+
+comp.threshold.value=-16;
+comp.knee.value=18;
+comp.ratio.value=4.5;
+comp.attack.value=0.008;
+comp.release.value=0.24;
+
+master=ctx.createGain();
+master.gain.value=enabled?MIX.master:0;
+
+bus=ctx.createGain();
+bus.gain.value=0.72;
+
+bus.connect(comp);
+comp.connect(master);
+master.connect(ctx.destination);
+
+return true;
+
+}
+
+const decodeBuf=ab=>new Promise((res,rej)=>{
+const p=ctx.decodeAudioData(ab,res,rej);
+if(p&&p.catch)p.catch(rej);
+}
+);
+
+function measureRms(buffer){
+
+let sum=0,count=0;
+
+for(let c=0;
+c<buffer.numberOfChannels;
+c++){
+
+const data=buffer.getChannelData(c);
+
+const stride=Math.max(1,Math.floor(data.length/18000));
+
+for(let i=0;
+i<data.length;
+i+=stride){
+sum+=data[i]*data[i];
+count++;
+}
+
+}
+
+return Math.sqrt(sum/Math.max(1,count));
+
+}
+
+async function setCar(id){
+
+stopCar();
+
+carId=id;
+
+audioFailed=false;
+
+const my=++token;
+
+try{
+
+if(!ensureContext()){
+audioFailed=true;
+renderControlUI();
+return;
+}
+
+if(!manifest){
+
+manifest=(await import('../../audio/audio-manifest.js')).default;
+
+}
+
+const own=PACK_OF(id),other=own==='p'?'f':'p';
+
+const keys=new Set([...Object.keys(manifest[own]),...Object.keys(manifest[other])]);
+
+const map={
+}
+,isLoop={
+}
+;
+
+for(const key of keys){
+
+const pack=manifest[own][key]?own:other;
+
+const ck=pack+':'+key;
+
+if(!decoded[ck]){
+
+const clipResponse=await fetch(manifest[pack][key].src);
+
+if(!clipResponse.ok)throw new Error(`Could not load audio clip ${
+key}
+ (${
+clipResponse.status}
+).`);
+
+decoded[ck]=await decodeBuf(await clipResponse.arrayBuffer());
+
+}
+
+if(my!==token)return;
+
+const buffer=decoded[ck];
+
+map[key]=buffer;
+
+isLoop[key]=!!manifest[pack][key].l;
+
+const rms=measureRms(buffer);
+
+oneShotTrim[key]=clamp(0.22/Math.max(rms,0.02),0.58,1.65);
+
+}
+
+buffers=map;
+
+loops={
+}
+;
+
+for(const key of keys){
+
+if(!isLoop[key])continue;
+
+const src=ctx.createBufferSource();
+src.buffer=map[key];
+src.loop=true;
+
+const g=ctx.createGain();
+g.gain.value=0;
+
+src.connect(g);
+g.connect(bus);
+
+src.start(0,Math.random()*map[key].duration);
+
+loops[key]={
+src,g,cur:0,tgt:0}
+;
+
+}
+
+prevGear=gear;
+prevAlive=engineRunning&&!engineStalled;
+ready=true;
+
+if(pendingStartKind&&ctx.state==='running'){
+
+const kind=pendingStartKind;
+pendingStartKind=null;
+beginStart(kind);
+
+}
+
+renderControlUI();
+
+}
+catch(err){
+
+if(my!==token)return;
+
+audioFailed=true;
+
+console.warn('Car audio could not be prepared:',err);
+
+renderControlUI();
+
+}
+
+}
+
+function stopCar(){
+
+token++;
+ready=false;
+started=false;
+engineLevel=0;
+startGate=Infinity;
+
+pendingStartKind=null;
+prevAlive=false;
+oneShotTrim={
+}
+;
+
+for(const k in loops){
+try{
+loops[k].src.stop();
+loops[k].src.disconnect();
+loops[k].g.disconnect();
+}
+catch(e){
+}
+}
+
+loops={
+}
+;
+buffers={
+}
+;
+lastPlay={
+}
+;
+
+}
+
+function play(key,vol=1,rate=1,delay=0,cooldown=0){
+
+const buf=buffers[key];
+if(!ready||!buf)return;
+
+const now=ctx.currentTime;
+
+if(cooldown&&lastPlay[key]&&now-lastPlay[key]<cooldown)return;
+
+lastPlay[key]=now;
+
+const src=ctx.createBufferSource();
+src.buffer=buf;
+src.playbackRate.value=rate;
+
+const trim=oneShotTrim[key]||1;
+
+const g=ctx.createGain();
+g.gain.value=clamp(vol*MIX.oneShot*trim,0,0.95);
+
+src.connect(g);
+g.connect(bus);
+src.start(now+delay);
+
+src.onended=()=>{
+try{
+src.disconnect();
+g.disconnect();
+}
+catch(e){
+}
+}
+;
+
+}
+
+function beginStart(kind){
+
+if(!ctx||ctx.state!=='running'||!ready)return;
+
+const now=ctx.currentTime;
+started=true;
+
+play('Engine_Ignition_Electrical_Wakeup_Click',0.68);
+
+if(kind==='cold'){
+
+play('Engine_Cold_Start',0.62,1,0.12);
+
+startGate=now+2.25;
+
+}
+else{
+
+play('Engine_Starter_Motor_Cranking',0.62,1,0.08);
+
+play('Engine_Start_Catch',0.68,1,1.02);
+
+startGate=now+1.68;
+
+}
+
+}
+
+function cancelStart(){
+
+pendingStartKind=null;
+
+if(started)play('Engine_Shutdown',0.32);
+
+started=false;
+
+engineLevel=0;
+
+startGate=Infinity;
+
+}
+
+function startEngine(kind='cold'){
+
+if(!ensureContext()){
+audioFailed=true;
+return false;
+}
+
+pendingStartKind=kind;
+
+if(ctx.state!=='running'){
+
+ctx.resume().then(()=>{
+
+unlocked=true;
+
+if(ready&&pendingStartKind){
+
+const pending=pendingStartKind;
+pendingStartKind=null;
+beginStart(pending);
+
+}
+
+refreshButton();
+
+}
+).catch(()=>{
+audioFailed=true;
+renderControlUI();
+}
+);
+
+}
+else{
+
+unlocked=true;
+
+if(ready){
+pendingStartKind=null;
+beginStart(kind);
+}
+
+refreshButton();
+
+}
+
+return true;
+
+}
+
+function unlock(){
+
+if(!ensureContext()){
+audioFailed=true;
+renderControlUI();
+return;
+}
+
+if(ctx.state!=='running')ctx.resume().then(()=>{
+
+unlocked=true;
+
+if(pendingStartKind&&ready){
+const pending=pendingStartKind;
+pendingStartKind=null;
+beginStart(pending);
+}
+
+refreshButton();
+
+}
+).catch(()=>{
+}
+);
+
+else{
+
+unlocked=true;
+
+if(pendingStartKind&&ready){
+const pending=pendingStartKind;
+pendingStartKind=null;
+beginStart(pending);
+}
+
+refreshButton();
+
+}
+
+}
+
+const unlockEvents=['pointerdown','keydown','touchend'];
+
+const unlockHandler=event=>{
+
+if(event&&event.target&&event.target.closest&&event.target.closest('#soundBtn'))return;
+
+unlock();
+
+if(ctx&&ctx.state==='running')unlockEvents.forEach(ev=>window.removeEventListener(ev,unlockHandler,true));
+
+}
+;
+
+unlockEvents.forEach(ev=>window.addEventListener(ev,unlockHandler,true));
+
+function setEnabled(v){
+
+enabled=v;
+if(master)master.gain.value=enabled?MIX.master:0;
+
+refreshButton();
+if(enabled)unlock();
+
+}
+
+document.addEventListener('visibilitychange',()=>{
+
+if(!ctx)return;
+
+if(document.hidden)ctx.suspend();
+else if(unlocked)ctx.resume();
+
+}
+);
+
+window.addEventListener('keydown',e=>{
+if(e.code===getBoundKeyCode('toggleSound')&&!e.repeat&&!e.defaultPrevented&&!document.getElementById('toolsPanel')?.classList.contains('is-open'))setEnabled(!enabled);
+}
+);
+
+document.addEventListener('DOMContentLoaded',refreshButton);
+
+refreshButton();
+
+function layer(key,target){
+const l=loops[key];
+if(l)l.tgt=target;
+}
+
+function rate(key,r){
+const l=loops[key];
+if(l)l.src.playbackRate.value=r;
+}
+
+function update(dt){
+
+if(!ready||!ctx||ctx.state!=='running')return;
+
+const now=ctx.currentTime;
+
+const alive=engineRunning&&!engineStalled;
+
+const thr=throttle/100,brk=brake/100,ped=clutchPos/100;
+
+const eng=clamp((0.8-ped)/0.6,0,1);
+
+const dir=gear>0?1:gear<0?-1:0;
+
+const kmh=Math.abs(vehicleSpeed)*3.6,along=vehicleSpeed*dir;
+
+const coupled=alive&&dir!==0&&eng>0.05;
+
+const lat=Math.abs(latAccelSmooth),long=longAccelSmooth;
+
+const quiet=autoGear?0.55:1;
+
+sweepCool-=dt;
+biteCool-=dt;
+
+if(started&&prevAlive&&!alive){
+
+play('Engine_Shutdown',0.58);
+
+startGate=Infinity;
+
+started=false;
+
+}
+
+prevAlive=alive;
+
+const eTarget=(started&&alive&&now>=startGate)?1:0;
+
+engineLevel=smooth(engineLevel,eTarget,eTarget?3:25,dt);
+
+const E=engineLevel*MIX.engine;
+
+if(gear!==prevGear){
+
+const from=prevGear,to=gear;
+
+play('Gearbox_Gear_Lever_Shifter_Movement',0.38*quiet);
+
+triggerFeedback(0.18,[9]);
+
+if(to===0)play('Gearbox_Neutral_Engagement',0.42*quiet,1,0.07);
+
+else if(to<0)play('Gearbox_Reverse_Engagement',0.48*quiet,1,0.07);
+
+else play('Gearbox_'+['','1st','2nd','3rd','4th','5th','6th'][to]+'_Gear_Engagement',0.48*quiet,1,0.07);
+
+if(from>0&&to>0){
+
+if(to>from)play('Gearbox_Upshift',MIX.gearbox*quiet,1,0.05);
+
+else{
+
+play('Gearbox_Downshift',MIX.gearbox*quiet,1,0.05);
+
+if(autoGear||thr>0.2||throttleTarget>20)play('Gearbox_Downshift_Rev_Match_Throttle_Blip',0.34*quiet,1,0.02);
+
+}
+
+}
+
+prevGear=gear;
+
+}
+
+if(!clutchDown&&clutchPos>50){
+clutchDown=true;
+play('Clutch_Pedal_Press',0.32*quiet);
+triggerFeedback(0.12,[9]);
+}
+
+else if(clutchDown&&clutchPos<25){
+clutchDown=false;
+play('Clutch_Pedal_Release',0.30*quiet);
+}
+
+if(clutchDown===false&&!autoGear&&gear!==0&&alive&&biteCool<=0&&ped<0.6&&ped>0.45&&kmh<40&&throttleTarget>5){
+
+play('Clutch_Bite_Point_Engagement',0.38);
+triggerFeedback(0.25,[14,10,14]);
+biteCool=1.2;
+
+}
+
+const TT=throttleTarget;
+
+if(!coupled&&alive&&started){
+
+if(TT>=80&&prevTT<30&&sweepCool<=0){
+play('Engine_Rev_Up_Sweep',0.35);
+sweepCool=1.5;
+}
+
+if(TT<20&&prevTT>=60&&engineRPM>4500&&sweepCool<=0){
+play('Engine_Rev_Down_Sweep',0.35);
+sweepCool=1.5;
+}
+
+}
+
+if(coupled&&TT<20&&prevTT>=60&&engineRPM>4500){
+
+play('Engine_Throttle_Lift_Overrun',0.28,1,0,0.7);
+
+if(engineRPM>6000)play('Exhaust_Crackles_On_Overrun',0.20,1,0.05,2.2);
+
+}
+
+prevTT=TT;
+
+const overrun=coupled&&thr<0.1&&along>2&&eng>0.5;
+
+if(overrun&&engineRPM>5000){
+
+popTimer-=dt;
+
+if(popTimer<=0){
+play('Exhaust_Pops',0.16+Math.random()*0.08,0.9+Math.random()*0.2);
+popTimer=0.55+Math.random()*1.0;
+}
+
+}
+
+const r=engineRPM,wts=[0,0,0,0,0];
+
+if(r<=RPM_LAYERS[0][1])wts[0]=1;
+
+else if(r>=RPM_LAYERS[4][1])wts[4]=1;
+
+else for(let i=0;
+i<4;
+i++){
+
+if(r<RPM_LAYERS[i+1][1]){
+
+const t=(r-RPM_LAYERS[i][1])/(RPM_LAYERS[i+1][1]-RPM_LAYERS[i][1]);
+
+wts[i]=1-t;
+wts[i+1]=t;
+break;
+
+}
+
+}
+
+const vol=(overrun?0.18:0.24)+0.46*Math.pow(clamp(thr,0,1),1.45);
+
+RPM_LAYERS.forEach(([key,c],i)=>{
+
+layer(key,wts[i]*vol*E);
+
+rate(key,i===0?clamp(r/1000,0.75,1.25):clamp(r/c,0.8,1.3));
+
+}
+);
+
+const rpmN=clamp(r/9000,0,1);
+
+layer('Exhaust_Under_Load',thr*sstep(2000,6000,r)*MIX.load*E);
+
+rate('Exhaust_Under_Load',clamp(0.7+rpmN*0.6,0.7,1.3));
+
+layer('Engine_Full_Throttle_Acceleration',coupled?sstep(0.76,0.98,thr)*MIX.load*0.55*E:0);
+
+layer('Engine_Partial_Throttle_Acceleration',coupled?bell(0.16,0.38,0.68,0.9,thr)*MIX.load*0.55*E:0);
+
+rate('Engine_Full_Throttle_Acceleration',clamp(r/5500,0.8,1.3));
+
+rate('Engine_Partial_Throttle_Acceleration',clamp(r/5000,0.8,1.3));
+
+layer('Engine_Steady_Speed_Cruising_Loop',coupled&&thr>0.06&&thr<0.4&&kmh>30?0.14*E:0);
+
+rate('Engine_Steady_Speed_Cruising_Loop',clamp(r/4000,0.8,1.3));
+
+layer('Engine_Braking',overrun?(0.22+0.5*rpmN)*MIX.overrun*E:0);
+
+rate('Engine_Braking',clamp(r/5000,0.8,1.3));
+
+layer('Engine_Stationary_Revving_Neutral',!coupled&&alive&&thr>0.1?Math.pow(thr,1.2)*0.18*E:0);
+
+rate('Engine_Stationary_Revving_Neutral',clamp(r/5000,0.7,1.4));
+
+layer('Engine_Rev_Limiter_Ignition_Cut',alive&&r>8700&&thr>0.4?0.55*E:0);
+
+layer('Exhaust_Idle_Burble',alive&&r<1800&&thr<0.1?0.09*E:0);
+
+layer('Gearbox_Transmission_Whine',dir!==0&&kmh>5?sstep(5,120,kmh)*MIX.whine*(0.4+0.6*eng):0);
+
+rate('Gearbox_Transmission_Whine',clamp(0.5+kmh/150,0.5,1.7));
+
+const sf=sstep(2,25,kmh);
+
+layer('Brakes_Normal_Brake_Application_Friction',sf*clamp(brk/0.5,0,1)*(1-clamp((brk-0.5)/0.35,0,1))*MIX.brakes);
+
+layer('Brakes_Hard_Braking',sf*bell(0.45,0.65,0.85,0.97,brk)*MIX.brakes*1.1);
+
+layer('Brakes_Emergency_Maximum_Braking',sstep(0.85,0.99,brk)*sstep(30,60,kmh)*MIX.brakes*1.2);
+
+layer('Brakes_Brake_Pad_Disc_Squeal',brk>0.25&&kmh>3?clamp(brk,0,1)*(1-sstep(15,50,kmh))*sstep(3,8,kmh)*0.28:0);
+
+const brakeRate=clamp(0.9+kmh/250,0.9,1.25);
+
+rate('Brakes_Normal_Brake_Application_Friction',brakeRate);
+rate('Brakes_Hard_Braking',brakeRate);
+
+if(prevBrake>0.45&&brk<0.12&&kmh>5)play('Brakes_Brake_Release',0.32,1,0,0.5);
+
+prevBrake=brk;
+
+layer('Tyres_Rolling_Low_Speed',bell(1,8,25,70,kmh)*MIX.tyres);
+
+layer('Tyres_Rolling_Medium_Speed',bell(25,60,100,150,kmh)*MIX.tyres);
+
+layer('Tyres_Rolling_High_Speed',sstep(100,170,kmh)*MIX.tyres);
+
+const rollRate=clamp(0.8+kmh/220,0.8,1.3);
+
+['Tyres_Rolling_Low_Speed','Tyres_Rolling_Medium_Speed','Tyres_Rolling_High_Speed'].forEach(k=>rate(k,rollRate));
+
+layer('Tyres_Friction_On_Asphalt',sstep(10,100,kmh)*0.15);
+
+layer('Tyres_Cornering_Tyre_Scrub',clamp((lat-2.5)/4,0,1)*sf*MIX.skid);
+
+layer('Tyres_Light_Tyre_Squeal',clamp((lat-5.5)/3,0,1)*sf*MIX.skid*0.9);
+
+layer('Tyres_Heavy_Tyre_Squeal',clamp((lat-8.5)/2,0,1)*sf*MIX.skid);
+
+layer('Tyres_Skid_Slide',clamp((lat-9.5)/1.2,0,1)*sf*MIX.skid*0.8);
+
+layer('Tyres_Lockup',brk>0.97&&kmh>45?sstep(45,80,kmh)*0.4:0);
+
+layer('Tyres_Wheelspin',coupled&&thr>0.85&&eng>0.7&&Math.abs(gear)<=2&&kmh<40&&r>5500?0.4:0);
+
+if(prevLong>-5&&long<=-5&&kmh>25){
+
+play('Suspension_Compression',0.32,1,0,0.8);
+
+triggerFeedback(0.48,[28]);
+
+}
+
+if(prevLong<-4&&long>=-1.5&&prevKmh>8){
+
+play('Suspension_Rebound',0.28,1,0,0.8);
+
+triggerFeedback(0.22,[14]);
+
+}
+
+if(lat>7.2&&prevLat<=7.2)triggerFeedback(0.42,[22,14,22]);
+
+prevLat=lat;
+
+prevLong=long;
+prevKmh=kmh;
+
+layer('Aero_Low_Speed_Airflow',bell(5,25,50,100,kmh)*MIX.wind);
+
+layer('Aero_Medium_Speed_Airflow',bell(50,90,130,190,kmh)*MIX.wind);
+
+layer('Aero_High_Speed_Airflow',sstep(130,230,kmh)*MIX.wind);
+
+for(const k in loops){
+
+const l=loops[k];
+
+l.cur=smooth(l.cur,l.tgt,16,dt);
+
+l.g.gain.value=l.cur<0.0005?0:l.cur;
+
+l.tgt=0;
+
+}
+
+}
+
+return{
+
+setCar,stopCar,update,startEngine,cancelStart,
+canStart:()=>ready||audioFailed||(!window.AudioContext&&!window.webkitAudioContext),
+toggle:()=>{
+if(!unlocked){
+unlock();
+return;
+}
+setEnabled(!enabled);
+}
+,
+unlock
+}
+;
+
+}
+)();
+
+function renderMultiplayerRoster(){
+
+if(!mpRoster||!mpClient)return;
+
+const stats=mpClient.getStats();
+
+const profiles=mpClient.getProfiles();
+
+const rows=[];
+
+if(mpClient.userId){
+
+const selfProfile=profiles[mpClient.userId]||{
+name:document.getElementById('mpPlayerName')?.value||'You',modelId:activeModelId}
+;
+
+rows.push(`<div class="mp-roster-item"><span><strong>${
+escapeMpText(selfProfile.name||'You')}
+</strong><br><small>You · ${
+selfProfile.modelId==='porsche992'?'Porsche 992 GT3 R':'LaFerrari'}
+</small></span><small>LOCAL</small></div>`);
+
+}
+
+for(const[userId,profile]of Object.entries(profiles)){
+
+if(userId===mpClient.userId)continue;
+
+rows.push(`<div class="mp-roster-item"><span><strong>${
+escapeMpText(profile.name||'Driver')}
+</strong><br><small>${
+profile.modelId==='porsche992'?'Porsche 992 GT3 R':'LaFerrari'}
+</small></span><small>ONLINE</small></div>`);
+
+}
+
+mpRoster.innerHTML=rows.length?rows.join(''):'<div class="mp-roster-empty">No other drivers connected.</div>';
+
+}
+
+function escapeMpText(value){
+
+return String(value??'').replace(/[&<>"']/g,ch=>({
+'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+}[ch]));
+
+}
+
+function renderMultiplayerStats(stats=null){
+
+if(!mpStats)return;
+
+const s=stats||mpClient?.getStats?.()||{
+peerCount:0,averagePing:null,latencies:{
+}
+}
+;
+
+const directLinks=Object.values(s.latencies||{
+}
+).filter(item=>item.direct).length;
+
+const ping=s.averagePing===null?'measuring RTT…':`${
+s.averagePing}
+ ms average RTT`;
+
+mpStats.textContent=`${
+s.peerCount}
+ peer${
+s.peerCount===1?'':'s'}
+ connected · ${
+ping}
+ · 25 Hz snapshots${
+s.peerCount?` · ${
+directLinks}
+ direct WebRTC link${
+directLinks===1?'':'s'}
+`:''}
+`;
+
+if(multiplayerToggle)multiplayerToggle.textContent=s.peerCount?`Online ${
+s.peerCount+1}
+`:'Multiplayer';
+
+if(document.getElementById('mpCopyInvite'))document.getElementById('mpCopyInvite').disabled=!mpClient?.room;
+
+if(document.getElementById('mpLeaveRoom'))document.getElementById('mpLeaveRoom').disabled=!mpClient?.room;
+
+if(document.getElementById('mpCreateRoom'))document.getElementById('mpCreateRoom').disabled=Boolean(mpClient?.room);
+
+if(document.getElementById('mpJoinRoom'))document.getElementById('mpJoinRoom').disabled=Boolean(mpClient?.room);
+
+renderMultiplayerRoster();
+
+}
+
+function renderMultiplayerStatus(message){
+
+if(mpStatus)mpStatus.textContent=message;
+
+}
+
+function multiplayerSpawnSlotForUser(userId){
+
+let hash=2166136261;
+
+for(const ch of String(userId||''))hash=Math.imul(hash^ch.charCodeAt(0),16777619)>>>0;
+
+return hash%4;
+
+}
+
+function openMultiplayerPanel(open){
+
+if(!multiplayerPanel)return;
+
+const shouldOpen=open===undefined?multiplayerPanel.hidden:Boolean(open);
+
+if(shouldOpen&&currentExperience!=='multiplayer')return;
+
+multiplayerPanel.hidden=!shouldOpen;
+
+multiplayerToggle?.setAttribute('aria-expanded',String(shouldOpen));
+
+}
+
+function syncAutoGearButton(){
+
+const button=document.getElementById('autoGear');
+
+if(button){
+button.classList.toggle('active',autoGear);
+button.textContent=autoGear?'Auto gears: ON':'Auto gears: OFF';
+}
+
+const range=document.getElementById('rangeBtn');
+
+if(range)range.style.display=autoGear?'':'none';
+
+const hudRange=document.getElementById('autoRangeSelector');
+if(hudRange)hudRange.hidden=!autoGear;
+
+}
+
+function applyRenderProfile(driveMode){
+  if(!renderer)return;
+
+  const devicePixelRatio=Math.max(1,window.devicePixelRatio||1);
+  const coarsePointer=Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+  const mobileLike=coarsePointer || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent||'');
+  // Driving is fill-rate heavy on phones. A 1.2x buffer still looks sharp while
+  // rendering about 20% fewer pixels than 1.35x and far fewer than native DPR.
+  const cap=driveMode?(mobileLike?1.2:1.45):(mobileLike?1.35:1.65);
+  renderPixelRatioCap=Math.min(devicePixelRatio,cap);
+  renderPixelRatioFloor=Math.min(renderPixelRatioCap,mobileLike?0.85:1.0);
+  const pixelRatio=renderPixelRatioCap;
+  if(Math.abs(renderer.getPixelRatio()-pixelRatio)>0.01)renderer.setPixelRatio(pixelRatio);
+  if(camera){
+    camera.far=driveMode?1350:2500;
+    camera.updateProjectionMatrix();
+  }
+  frameTimeEmaMs=16.7;
+  lastPerformanceScaleAt=0;
+}
+
+function updateAdaptiveRenderScale(time, frameDeltaMs){
+  if(!renderer || currentExperience==='menu' || trackComponentsViewerActive)return;
+  const sample=Math.min(60,Math.max(8,frameDeltaMs));
+  frameTimeEmaMs += (sample-frameTimeEmaMs)*0.08;
+  if(time-lastPerformanceScaleAt<2400)return;
+  lastPerformanceScaleAt=time;
+
+  const current=renderer.getPixelRatio();
+  let next=current;
+  if(frameTimeEmaMs>22.5 && current>renderPixelRatioFloor+0.015){
+    next=Math.max(renderPixelRatioFloor,current-0.1);
+  }else if(frameTimeEmaMs<15.8 && current<renderPixelRatioCap-0.015){
+    next=Math.min(renderPixelRatioCap,current+0.05);
+  }
+  if(Math.abs(next-current)>=0.04){
+    renderer.setPixelRatio(next);
+    // The CSS size is unchanged; only the drawing-buffer resolution is scaled.
+    renderer.setSize(Math.max(1,stage.clientWidth),Math.max(1,stage.clientHeight),false);
+  }
+}
+
+function setWorldLoading(progress, title, subtitle) {
+  loading.classList.remove('done', 'failed');
+  progressBar.style.width = `${Math.max(0, Math.min(100, progress))}%`;
+  loadTitle.textContent = title;
+  loadSub.textContent = subtitle;
+}
+
+function setMultiplayerWorldProgress(progress, title, subtitle) {
+  if (!mpWorldProgress) return;
+  const value = Math.max(0, Math.min(100, Number(progress) || 0));
+  mpWorldProgress.hidden = false;
+  if (mpWorldProgressTitle) mpWorldProgressTitle.textContent = title;
+  if (mpWorldProgressValue) mpWorldProgressValue.textContent = `${Math.round(value)}%`;
+  if (mpWorldProgressBar) mpWorldProgressBar.style.width = `${value}%`;
+  if (mpWorldProgressText) mpWorldProgressText.textContent = subtitle;
+}
+
+function hideMultiplayerWorldProgress() {
+  if (mpWorldProgress) mpWorldProgress.hidden = true;
+}
+
+function setMultiplayerWorldRole(role) {
+  if (!mpWorldSetup) return;
+  const isJoining = role === 'join';
+  mpWorldSetup.hidden = isJoining;
+  if (mpWorldChoice) mpWorldChoice.disabled = false;
+  if (mpRandomTrackLength) mpRandomTrackLength.disabled = false;
+  if (mpRandomLengthField) mpRandomLengthField.hidden = mpWorldChoice?.value !== 'random';
+}
+
+function createMultiplayerWorldSeed() {
+  const value = new Uint32Array(1);
+  crypto.getRandomValues(value);
+  return value[0] || 1;
+}
+
+async function prepareMultiplayerWorld(rawConfig) {
+  const mapChoice = rawConfig?.mapChoice === 'random' ? 'random' : rawConfig?.mapChoice === 'original' ? 'original' : null;
+  const lengthKm = Number(rawConfig?.lengthKm);
+  const seed = Number(rawConfig?.seed);
+  if (!mapChoice || !Number.isInteger(lengthKm) || lengthKm < 1 || lengthKm > 20 || !Number.isInteger(seed) || seed < 1 || seed > 0xffffffff) {
+    throw new Error('The multiplayer host supplied invalid track settings. Ask the host to recreate the room.');
+  }
+
+  releaseDriveInputs();
+  throttle = throttleTarget = 0;
+  brake = brakeTarget = 0;
+  vehicleSpeed = 0;
+  setMultiplayerWorldProgress(3, 'Preparing shared multiplayer world…', 'Synchronizing the host-selected map settings.');
+  await carAudioLoadPromise;
+  if (currentExperience !== 'multiplayer') throw new Error('Multiplayer world preparation was cancelled.');
+
+  if (mapChoice === 'random') {
+    activateOriginalWorld();
+    setMultiplayerWorldProgress(12, 'Preparing random circuit…', `All players are building the same ${lengthKm} km layout from seed ${seed}.`);
+    const generatedMap = await createRandomCircuitMap(scene, THREE, lengthKm, {
+      seed,
+      onProgress: ({ phase, completed, total, message }) => {
+        if (phase === 'assets') {
+          setMultiplayerWorldProgress(18, 'Loading shared track assets…', message);
+        } else if (phase === 'building') {
+          const ratio = total ? completed / total : 1;
+          setMultiplayerWorldProgress(22 + ratio * 68, `Building shared ${lengthKm} km circuit…`, message);
+        } else if (phase === 'ready') {
+          setMultiplayerWorldProgress(94, 'Registering collision and map alignment…', message);
+        }
+      },
+    });
+    if (currentExperience !== 'multiplayer') {
+      generatedMap.dispose();
+      throw new Error('Multiplayer world preparation was cancelled.');
+    }
+    originalCircuitMap.root.visible = false;
+    if (rawConfig.layoutHash && generatedMap.layoutHash !== rawConfig.layoutHash) {
+      generatedMap.dispose();
+      throw new Error('This device generated a different circuit layout. Update all players to the same game build before joining.');
+    }
+    randomCircuitMap = generatedMap;
+    circuitMap = generatedMap;
+    publishActiveRoadAlignment(generatedMap);
+  } else {
+    setMultiplayerWorldProgress(72, 'Loading original Open World…', 'Keeping the existing world layout and track data.');
+    if (currentExperience !== 'multiplayer') throw new Error('Multiplayer world preparation was cancelled.');
+    activateOriginalWorld();
+    if (rawConfig.layoutHash && rawConfig.layoutHash !== 'original-v1') {
+      throw new Error('The original map version does not match the room host. Update the game on every device.');
+    }
+  }
+
+  if (currentExperience !== 'multiplayer') throw new Error('Multiplayer world preparation was cancelled.');
+  setMultiplayerWorldProgress(98, 'Placing your car…', 'Preparing the shared start/finish and local spawn position.');
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  setMultiplayerWorldProgress(100, 'Multiplayer world ready', mapChoice === 'random'
+    ? `${lengthKm} km circuit is ready. Every player has the same track geometry and collision layout.`
+    : 'Original Open World is ready for all drivers.');
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  hideMultiplayerWorldProgress();
+  return Object.freeze({ protocol: 1, mapChoice, lengthKm, seed, layoutHash: mapChoice === 'random' ? randomCircuitMap?.layoutHash : 'original-v1' });
+}
+
+function showOpenWorldPicker() {
+  if (currentExperience !== 'menu') return;
+  if (modeGrid) modeGrid.hidden = true;
+  if (worldPicker) worldPicker.hidden = false;
+  if (worldPickerError) {
+    worldPickerError.hidden = true;
+    worldPickerError.textContent = '';
+  }
+}
+
+function hideOpenWorldPicker() {
+  if (worldPicker) worldPicker.hidden = true;
+  if (modeGrid) modeGrid.hidden = false;
+}
+
+function activateOriginalWorld() {
+  if (!originalCircuitMap?.root) throw new Error('The original open-world map has not finished loading.');
+  if (randomCircuitMap) {
+    randomCircuitMap.dispose();
+    randomCircuitMap = null;
+  }
+  originalCircuitMap.root.visible = true;
+  circuitMap = originalCircuitMap;
+  publishActiveRoadAlignment(originalCircuitMap);
+}
+
+async function setExperienceMode(mode, options = {}) {
+  if (currentExperience !== 'menu') return;
+  if (!['test', 'open-world', 'multiplayer'].includes(mode)) return;
+
+  currentExperience = mode;
+  const driveMode = mode !== 'test';
+  const multiplayer = mode === 'multiplayer';
+
+  if (modeHome) modeHome.hidden = true;
+  if (returnHomeButton) returnHomeButton.hidden = false;
+  appShell.dataset.mode = mode;
+  appShell.classList.toggle('driving-mode', driveMode);
+
+  if (multiplayerToggle) {
+    multiplayerToggle.hidden = !multiplayer;
+    multiplayerToggle.setAttribute('aria-expanded', 'false');
+  }
+
+  if (multiplayer) {
+    appShell.classList.add('mp-lobby-active');
+    openMultiplayerPanel(true);
+    renderMultiplayerStatus('Create a room or join an active room to drive with other players.');
+  } else {
+    appShell.classList.remove('mp-lobby-active');
+    openMultiplayerPanel(false);
+  }
+
+  if (driveMode) {
+    autoGear = false;
+    autoRange = 'D';
+    setRange('D');
+  } else {
+    autoGear = false;
+  }
+  syncAutoGearButton();
+  applyRenderProfile(driveMode);
+
+  // Request fullscreen synchronously within the originating user gesture,
+  // before any asynchronous asset or track-generation work begins.
+  if (driveMode && !multiplayer && !document.fullscreenElement && appShell.requestFullscreen) {
+    try {
+      await appShell.requestFullscreen();
+      drivingModeOwnsFullscreen = true;
+    } catch (_) {
+      drivingModeOwnsFullscreen = false;
+    }
+  } else if (!driveMode && drivingModeOwnsFullscreen && document.fullscreenElement === appShell) {
+    try { await document.exitFullscreen(); } catch (_) {}
+    drivingModeOwnsFullscreen = false;
+  }
+
+  requestAnimationFrame(() => resize());
+
+  if (mode === 'open-world') {
+    const mapChoice = options.mapChoice === 'random' ? 'random' : 'original';
+    const lengthKm = Number(options.lengthKm || randomTrackLength?.value || 5);
+    releaseDriveInputs();
+    throttle = throttleTarget = 0;
+    brake = brakeTarget = 0;
+    vehicleSpeed = 0;
+    setWorldLoading(6, 'Preparing Open World…', 'Loading the selected map, vehicle, driving audio and world systems.');
+
+    try {
+      if (!loaded) {
+        setWorldLoading(10, 'Loading your car…', 'Preparing vehicle geometry, wheel assemblies and the driving camera.');
+        await loadCarModel(carSelector.value || 'laferrari');
+      } else {
+        setWorldLoading(18, 'Checking vehicle systems…', 'The selected car is ready. Verifying sound and driving resources.');
+        await carAudioLoadPromise;
+      }
+
+      if (mapChoice === 'random') {
+        // Preserve the supplied map as a first-class option. The old world is
+        // only hidden while a generated circuit is active; a new random build
+        // replaces only the previous generated world.
+        activateOriginalWorld();
+        setWorldLoading(24, 'Preparing track assets…', `Building a closed ${lengthKm} km circuit from reusable track modules.`);
+        const generatedMap = await createRandomCircuitMap(scene, THREE, lengthKm, {
+          onProgress: ({ phase, completed, total, message }) => {
+            if (phase === 'assets') {
+              setWorldLoading(28, 'Loading track assets…', message);
+            } else if (phase === 'building') {
+              const ratio = total ? completed / total : 1;
+              setWorldLoading(30 + ratio * 58, `Building ${lengthKm} km circuit…`, message);
+            } else if (phase === 'ready') {
+              setWorldLoading(92, 'Finalizing generated world…', message);
+            }
+          },
+        });
+        originalCircuitMap.root.visible = false;
+        randomCircuitMap = generatedMap;
+        circuitMap = generatedMap;
+        publishActiveRoadAlignment(generatedMap);
+      } else {
+        setWorldLoading(82, 'Restoring original world…', 'Keeping the existing open-world map and its original road layout.');
+        activateOriginalWorld();
+      }
+
+      setWorldLoading(96, 'Placing your car…', 'Aligning the vehicle with the selected world and checking the start position.');
+      resetCar();
+      setChase(true);
+      publishTrackPlayerPosition();
+      progressBar.style.width = '100%';
+      loadTitle.textContent = 'World ready';
+      loadSub.textContent = mapChoice === 'random'
+        ? `${lengthKm} km generated circuit assembled. Enjoy your drive.`
+        : 'Original open world loaded. Enjoy your drive.';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      loading.classList.add('done');
+      hideOpenWorldPicker();
+    } catch (error) {
+      console.error('Open-world preparation failed:', error);
+      try { activateOriginalWorld(); } catch (_) {}
+      currentExperience = 'menu';
+      appShell.dataset.mode = 'menu';
+      appShell.classList.remove('driving-mode', 'mp-lobby-active');
+      if (modeHome) modeHome.hidden = false;
+      if (returnHomeButton) returnHomeButton.hidden = true;
+      if (worldPicker) worldPicker.hidden = false;
+      if (modeGrid) modeGrid.hidden = true;
+      if (worldPickerError) {
+        worldPickerError.textContent = `The world could not be prepared: ${error?.message || error}. The original map is preserved; try again or choose it instead.`;
+        worldPickerError.hidden = false;
+      }
+      if (drivingModeOwnsFullscreen && document.fullscreenElement === appShell) {
+        try { await document.exitFullscreen(); } catch (_) {}
+        drivingModeOwnsFullscreen = false;
+      }
+    }
+    return;
+  }
+
+  // The original map is the safe lobby fallback. The room host chooses the
+  // actual multiplayer world; joined clients receive that exact selection and seed.
+  if (mode === 'multiplayer') {
+    try { activateOriginalWorld(); } catch (error) { console.warn(error); }
+    setMultiplayerWorldRole('host');
+    hideMultiplayerWorldProgress();
+  }
+  if (loaded) {
+    resetCar();
+    if (driveMode) setChase(true);
+  }
+}
+
+async function returnToModeMenu(){
+
+if(currentExperience==='menu')return;
+const leavingMultiplayer = currentExperience === 'multiplayer';
+
+throttleTarget=0;
+brakeTarget=0;
+
+releaseDriveInputs();
+
+currentExperience='menu';
+
+appShell.classList.remove('mp-lobby-active');
+
+appShell.dataset.mode='menu';
+
+appShell.classList.remove('driving-mode');
+
+if(modeHome)modeHome.hidden=false;
+if(worldPicker)worldPicker.hidden=true;
+if(modeGrid)modeGrid.hidden=false;
+if(worldPickerError)worldPickerError.hidden=true;
+
+if(returnHomeButton)returnHomeButton.hidden=true;
+
+if(multiplayerToggle){
+multiplayerToggle.hidden=true;
+multiplayerToggle.setAttribute('aria-expanded','false');
+}
+
+openMultiplayerPanel(false);
+
+if(mpClient?.room){
+
+try{
+await mpClient.disconnect();
+}
+catch(_){
+}
+
+for(const userId of[...remoteCarViews.keys()])removeRemoteCar(userId);
+
+remoteProfiles={
+}
+;
+multiplayerSpawnSlot=-1;
+if (mpClient?.setWorldReady) mpClient.setWorldReady(false);
+hideMultiplayerWorldProgress();
+
+renderMultiplayerStatus('Disconnected. Choose Multiplayer from the Menu to create or join a room.');
+
+renderMultiplayerStats();
+const createButton=document.getElementById('mpCreateRoom');
+
+const joinButton=document.getElementById('mpJoinRoom');
+
+if(createButton)createButton.disabled=false;
+
+if(joinButton)joinButton.disabled=false;
+
+}
+
+if (leavingMultiplayer) {
+  try { activateOriginalWorld(); } catch (error) { console.warn('Could not restore the original world after multiplayer:', error); }
+  if (mpClient?.setWorldReady) mpClient.setWorldReady(false);
+  hideMultiplayerWorldProgress();
+  // Also recover the lobby controls when the user cancels during map building,
+  // before a WebRTC room object exists and there is nothing to disconnect.
+  const createButton = document.getElementById('mpCreateRoom');
+  const joinButton = document.getElementById('mpJoinRoom');
+  if (createButton) createButton.disabled = false;
+  if (joinButton) joinButton.disabled = false;
+  if (mpWorldChoice) mpWorldChoice.disabled = false;
+  if (mpRandomTrackLength) mpRandomTrackLength.disabled = false;
+  setMultiplayerWorldRole('host');
+}
+
+autoGear=false;
+syncAutoGearButton();
+applyRenderProfile(false);
+
+if(loaded)resetCar();
+
+if(drivingModeOwnsFullscreen&&document.fullscreenElement===appShell){
+try{
+await document.exitFullscreen();
+}
+catch(_){
+}
+drivingModeOwnsFullscreen=false;
+}
+
+requestAnimationFrame(()=>resize());
+
+}
+
+async function startMultiplayer(isHost) {
+  if (currentExperience !== 'multiplayer') return;
+  if (!loaded || !scene) {
+    renderMultiplayerStatus('Please wait until the car finishes loading, then join the room.');
+    return;
+  }
+
+  const name = document.getElementById('mpPlayerName')?.value || 'Driver';
+  const code = isHost ? null : (mpRoomCode?.value || '');
+  const turnUrlsRaw = document.getElementById('mpTurnUrls')?.value || '';
+  const turnUrls = turnUrlsRaw.split(/[\s,;]+/).map(value => value.trim()).filter(Boolean);
+  const turnUsername = document.getElementById('mpTurnUser')?.value?.trim() || '';
+  const turnCredential = document.getElementById('mpTurnCredential')?.value || '';
+  if (turnUrls.length && ((turnUsername && !turnCredential) || (turnCredential && !turnUsername))) {
+    renderMultiplayerStatus('Enter both TURN username and credential, or leave both blank if your TURN server does not require them.');
+    return;
+  }
+
+  let roomWorldConfig = null;
+  if (isHost) {
+    const mapChoice = mpWorldChoice?.value === 'random' ? 'random' : 'original';
+    const lengthKm = Number(mpRandomTrackLength?.value || 5);
+    if (mapChoice === 'random' && (!Number.isInteger(lengthKm) || lengthKm < 1 || lengthKm > 20)) {
+      renderMultiplayerStatus('Choose a random track length between 1 km and 20 km.');
+      return;
+    }
+    roomWorldConfig = {
+      protocol: 1,
+      mapChoice,
+      lengthKm: mapChoice === 'random' ? lengthKm : 5,
+      seed: createMultiplayerWorldSeed(),
+      layoutHash: null,
+    };
+    setMultiplayerWorldRole('host');
+    if (mpWorldChoice) mpWorldChoice.disabled = true;
+    if (mpRandomTrackLength) mpRandomTrackLength.disabled = true;
+  } else {
+    setMultiplayerWorldRole('join');
+    renderMultiplayerStatus('Joining the room. The host will choose the world and track length for everyone.');
+  }
+
+  const createButton = document.getElementById('mpCreateRoom');
+  const joinButton = document.getElementById('mpJoinRoom');
+  if (createButton) createButton.disabled = true;
+  if (joinButton) joinButton.disabled = true;
+
+  try {
+    let ClientClass = await loadMultiplayerClientClass();
+    if (currentExperience !== 'multiplayer') return;
+    if (!mpClient) {
+      mpClient = new ClientClass({
+        onStatus: renderMultiplayerStatus,
+        onStats: renderMultiplayerStats,
+        onProfiles: (profiles, selfId) => syncRemoteProfiles(profiles, selfId),
+      });
+    }
+
+    // The host constructs the chosen world before opening the room. This means
+    // no player can join while the host is still creating the track.
+    if (isHost) {
+      const label = roomWorldConfig.mapChoice === 'random'
+        ? `the shared ${roomWorldConfig.lengthKm} km random circuit`
+        : 'the original Open World';
+      renderMultiplayerStatus(`Preparing ${label} before creating the room…`);
+      roomWorldConfig = await prepareMultiplayerWorld(roomWorldConfig);
+      if (currentExperience !== 'multiplayer') return;
+    }
+
+    const connected = await mpClient.connect({
+      code: isHost ? ClientClass.createRoomCode() : code,
+      isHost,
+      name,
+      modelId: activeModelId || carSelector.value,
+      worldConfig: roomWorldConfig,
+      turn: turnUrls.length ? { urls: turnUrls, username: turnUsername, credential: turnCredential } : null,
+    });
+    if (currentExperience !== 'multiplayer') return;
+
+    if (!isHost) {
+      const peerDeadline = Date.now() + 15000;
+      while (currentExperience === 'multiplayer' && Date.now() < peerDeadline && mpClient.getStats().peerCount === 0) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      if (currentExperience !== 'multiplayer') return;
+      if (mpClient.getStats().peerCount === 0) {
+        throw new Error('No active room host found. Check the room code and make sure the host has created the room.');
+      }
+
+      renderMultiplayerStatus('Connected to the room. Waiting for the host to send the selected map…');
+      roomWorldConfig = await mpClient.requestWorldConfig(25000);
+      if (currentExperience !== 'multiplayer') return;
+      renderMultiplayerStatus('Host map received. Building the exact same circuit on this device…');
+      roomWorldConfig = await prepareMultiplayerWorld(roomWorldConfig);
+    }
+
+    if (currentExperience !== 'multiplayer') return;
+    mpClient.setWorldReady(true);
+    mpRoomCode.value = connected.code;
+    multiplayerSpawnSlot = multiplayerSpawnSlotForUser(connected.userId);
+    resetCar();
+    resetCameraBehindCar();
+    setChase(true);
+    renderMultiplayerStats();
+    renderMultiplayerRoster();
+    appShell.classList.remove('mp-lobby-active');
+    openMultiplayerPanel(false);
+
+    if (!document.fullscreenElement && appShell.requestFullscreen) {
+      try {
+        await appShell.requestFullscreen();
+        drivingModeOwnsFullscreen = true;
+      } catch (_) {
+        drivingModeOwnsFullscreen = false;
+      }
+    }
+    requestAnimationFrame(() => resize());
+
+    const worldLabel = roomWorldConfig.mapChoice === 'random'
+      ? `Random circuit · ${roomWorldConfig.lengthKm} km`
+      : 'Original Open World';
+    if (isHost) {
+      renderMultiplayerStatus(`Room ${connected.code} created · ${worldLabel}. Share the invite link with your friends.`);
+      driveMsg.textContent = `ROOM ${connected.code} CREATED · ${worldLabel.toUpperCase()}`;
+    } else {
+      renderMultiplayerStatus(`Joined room ${connected.code} · ${worldLabel}. Waiting for other drivers…`);
+      driveMsg.textContent = `JOINED ROOM ${connected.code} · ${worldLabel.toUpperCase()}`;
+    }
+    driveMsg.className = 'drive-msg show warn';
+    setTimeout(() => driveMsg.classList.remove('show'), 4200);
+  } catch (error) {
+    if (currentExperience !== 'multiplayer') return;
+    console.error('Multiplayer setup failed:', error);
+    if (mpClient?.setWorldReady) mpClient.setWorldReady(false);
+    if (mpClient?.room) {
+      try { await mpClient.disconnect(); } catch (_) {}
+    }
+    try { activateOriginalWorld(); } catch (_) {}
+    multiplayerSpawnSlot = -1;
+    hideMultiplayerWorldProgress();
+    setMultiplayerWorldRole('host');
+    if (mpWorldChoice) mpWorldChoice.disabled = false;
+    if (mpRandomTrackLength) mpRandomTrackLength.disabled = false;
+    renderMultiplayerStatus(error?.message || 'Could not prepare the multiplayer room.');
+    if (createButton) createButton.disabled = false;
+    if (joinButton) joinButton.disabled = false;
+  }
+}
+
+const urlRoomCode=new URLSearchParams(location.search).get('room');
+
+if(urlRoomCode&&mpRoomCode)mpRoomCode.value=urlRoomCode.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);
+
+multiplayerToggle?.addEventListener('click',()=>{
+if(currentExperience==='multiplayer')openMultiplayerPanel();
+}
+);
+
+multiplayerClose?.addEventListener('click',()=>{
+if(appShell.classList.contains('mp-lobby-active'))returnToModeMenu();
+else openMultiplayerPanel(false);
+}
+);
+
+mpWorldChoice?.addEventListener('change', () => {
+  if (mpRandomLengthField) mpRandomLengthField.hidden = mpWorldChoice.value !== 'random';
+});
+
+document.getElementById('mpCreateRoom')?.addEventListener('click',()=>startMultiplayer(true));
+
+document.getElementById('mpJoinRoom')?.addEventListener('click',()=>startMultiplayer(false));
+
+document.getElementById('mpLeaveRoom')?.addEventListener('click',async()=>{
+
+await mpClient?.disconnect();
+
+for(const userId of[...remoteCarViews.keys()])removeRemoteCar(userId);
+
+remoteProfiles={
+}
+;
+
+multiplayerSpawnSlot=-1;
+if (mpClient?.setWorldReady) mpClient.setWorldReady(false);
+try { activateOriginalWorld(); } catch (_) {}
+setMultiplayerWorldRole('host');
+if (mpWorldChoice) mpWorldChoice.disabled = false;
+if (mpRandomTrackLength) mpRandomTrackLength.disabled = false;
+hideMultiplayerWorldProgress();
+
+resetCar();
+
+renderMultiplayerStatus('Disconnected. Choose the original world or a random circuit, then create a room or join a friend.');
+
+renderMultiplayerStats();
+
+
+if(currentExperience==='multiplayer'){
+
+ appShell.classList.add('mp-lobby-active');
+
+ openMultiplayerPanel(true);
+
+ if(drivingModeOwnsFullscreen&&document.fullscreenElement===appShell){
+try{
+await document.exitFullscreen();
+}
+catch(_){
+}
+drivingModeOwnsFullscreen=false;
+}
+
+}
+
+document.getElementById('mpCreateRoom').disabled=false;
+
+document.getElementById('mpJoinRoom').disabled=false;
+
+}
+);
+
+document.getElementById('mpCopyInvite')?.addEventListener('click',async()=>{
+
+if(!mpClient?.room||!mpClient.roomCode)return;
+
+const invite=new URL(location.href);
+
+invite.searchParams.set('room',mpClient.roomCode);
+
+try{
+
+await navigator.clipboard.writeText(invite.href);
+
+renderMultiplayerStatus('Invite link copied. Send it to the other driver.');
+
+}
+catch(_){
+
+if(mpRoomCode){
+
+mpRoomCode.value=invite.href;
+
+mpRoomCode.select();
+
+renderMultiplayerStatus('Clipboard unavailable. The invite link is selected; copy it manually.');
+
+}
+
+}
+
+}
+);
+
+mpRoomCode?.addEventListener('input',()=>{
+
+mpRoomCode.value=mpRoomCode.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);
+
+}
+);
+
+document.getElementById('tiltSteering')?.addEventListener('click',toggleTiltSteering);
+
+document.getElementById('mpPlayerName')?.addEventListener('change',()=>{
+
+if(mpClient?.room)mpClient.updateProfile({
+name:document.getElementById('mpPlayerName').value,modelId:activeModelId}
+);
+
+}
+);
+
+startEngineButton.addEventListener('click',requestEngineStart);
+
+startEngineDriveButton.addEventListener('click',requestEngineStart);
+
+
+document.querySelectorAll('[data-game-mode]').forEach(button=>button.addEventListener('click',()=>{
+  if(currentExperience!=='menu')return;
+  if(button.dataset.gameMode==='open-world'){
+    showOpenWorldPicker();
+    return;
+  }
+  setExperienceMode(button.dataset.gameMode);
+}));
+
+document.getElementById('worldPickerBack')?.addEventListener('click',hideOpenWorldPicker);
+document.getElementById('useOriginalWorld')?.addEventListener('click',()=>{
+  setExperienceMode('open-world',{mapChoice:'original'});
+});
+document.getElementById('generateRandomWorld')?.addEventListener('click',()=>{
+  const lengthKm=Number(randomTrackLength?.value||5);
+  if(!Number.isInteger(lengthKm)||lengthKm<1||lengthKm>20){
+    if(worldPickerError){worldPickerError.textContent='Choose a track length between 1 km and 20 km.';worldPickerError.hidden=false;}
+    return;
+  }
+  setExperienceMode('open-world',{mapChoice:'random',lengthKm});
+});
+
+returnHomeButton?.addEventListener('click',returnToModeMenu);
+
+document.getElementById('soundBtn').addEventListener('click',()=>SND.toggle());
+
+/* ===================== COCKPIT VIEW (LaFerrari) ===================== */
+let cockpit = null;
+
+const COCKPIT_EYE = new THREE.Vector3(-0.31, 0.885, -0.03);
+
+const WHEEL_CENTER = new THREE.Vector3(-0.31, 0.652, -0.445);
+
+const WHEEL_AXIS = new THREE.Vector3(0, 0.353, 0.936).normalize();
+
+const WHEEL_RADIUS = 0.165, WHEEL_BACK = -0.05, WHEEL_FRONT = 0.07;
+
+const CLUSTER_BOX = new THREE.Box3(new THREE.Vector3(-0.47, 0.6, -0.835), new THREE.Vector3(-0.14, 0.745, -0.775));
+
+const CLUSTER_CENTER = new THREE.Vector3(-0.3065, 0.672, -0.7955);
+
+const CLUSTER_SIZE = {
+ w: 0.272, h: 0.096 }
+;
+
+// The cockpit steering input is hit-tested against the actual steering-wheel
+// meshes in the loaded car model. The ray is rebuilt from the live camera on
+// every press, so moving the driver's view never leaves a stale screen-space
+// hitbox behind.
+const cockpitSteeringRaycaster = new THREE.Raycaster();
+const cockpitSteeringNdc = new THREE.Vector2();
+const cockpitSteeringPlane = new THREE.Plane();
+const cockpitSteeringCenter = new THREE.Vector3();
+const cockpitSteeringAxisWorld = new THREE.Vector3();
+const cockpitSteeringRightWorld = new THREE.Vector3();
+const cockpitSteeringDownWorld = new THREE.Vector3();
+const cockpitSteeringPoint = new THREE.Vector3();
+const cockpitSteeringOffset = new THREE.Vector3();
+const cockpitSteeringParentQuaternion = new THREE.Quaternion();
+let cockpitSteeringDrag = null;
+
+function isDescendantOf(object, ancestor) {
+  for (let node = object; node; node = node.parent) {
+    if (node === ancestor) return true;
+  }
+  return false;
+}
+
+function isVisibleInModelTree(object, treeRoot) {
+  for (let node = object; node; node = node.parent) {
+    if (!node.visible) return false;
+    if (node === treeRoot) return true;
+  }
+  return false;
+}
+
+function cockpitSteeringPointerHit(clientX, clientY) {
+  if (!cockpit?.steeringHitRoot || !cockpit.steeringPivot || !camera) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+
+  cockpitSteeringNdc.set(
+    ((clientX - rect.left) / rect.width) * 2 - 1,
+    -((clientY - rect.top) / rect.height) * 2 + 1
+  );
+  cockpitSteeringRaycaster.setFromCamera(cockpitSteeringNdc, camera);
+
+  const pivot = cockpit.steeringPivot;
+  const parent = pivot.parent || cockpit.root;
+  parent.updateWorldMatrix(true, false);
+  pivot.updateWorldMatrix(true, false);
+  pivot.getWorldPosition(cockpitSteeringCenter);
+  parent.getWorldQuaternion(cockpitSteeringParentQuaternion);
+
+  cockpitSteeringAxisWorld.copy(cockpit.steeringAxis || WHEEL_AXIS)
+    .applyQuaternion(cockpitSteeringParentQuaternion).normalize();
+  cockpitSteeringPlane.setFromNormalAndCoplanarPoint(
+    cockpitSteeringAxisWorld, cockpitSteeringCenter
+  );
+
+  if (!cockpitSteeringRaycaster.ray.intersectPlane(cockpitSteeringPlane, cockpitSteeringPoint)) {
+    return null;
+  }
+
+  cockpitSteeringOffset.copy(cockpitSteeringPoint).sub(cockpitSteeringCenter);
+  cockpitSteeringOffset.addScaledVector(
+    cockpitSteeringAxisWorld,
+    -cockpitSteeringOffset.dot(cockpitSteeringAxisWorld)
+  );
+
+  // The model's local +X axis is the horizontal diameter of both wheel rigs.
+  // The second basis vector is derived from the real wheel axle so the hit
+  // angle stays correct for the different Ferrari/Porsche steering columns.
+  cockpitSteeringRightWorld.set(1, 0, 0).applyQuaternion(cockpitSteeringParentQuaternion).normalize();
+  cockpitSteeringDownWorld.crossVectors(cockpitSteeringAxisWorld, cockpitSteeringRightWorld)
+    .negate().normalize();
+
+  const radius = cockpitSteeringOffset.length();
+  if (radius < 1e-4) return null;
+  return {
+    angle: Math.atan2(
+      cockpitSteeringOffset.dot(cockpitSteeringDownWorld),
+      cockpitSteeringOffset.dot(cockpitSteeringRightWorld)
+    ),
+    radius,
+    distance: cockpitSteeringRaycaster.ray.origin.distanceTo(cockpitSteeringPoint)
+  };
+}
+
+function cockpitSteeringPointerAngle(clientX, clientY) {
+  return cockpitSteeringPointerHit(clientX, clientY)?.angle ?? null;
+}
+
+function beginCockpitSteering(event) {
+  if (!cockpit?.active || !cockpit.steeringHitRoot || !cockpit.steeringPivot) return false;
+  if (steeringPointerId !== null && steeringPointerId !== -1) return false;
+  if (event.pointerType === "mouse" && event.button !== 0) return false;
+
+  let angle = null;
+  if (cockpit.modelId === "laferrari") {
+    const pointerHit = cockpitSteeringPointerHit(event.clientX, event.clientY);
+    if (!pointerHit) return false;
+
+    // Ferrari's extracted wheel contains small triangle gaps, especially on
+    // the left rim. Use a camera-projected annular 3D hit area around the real
+    // wheel instead of requiring the very first triangle hit to be wheel mesh.
+    // This remains in wheel space, so it follows every saved/live camera angle.
+    const innerRadius = cockpit.steeringHitInnerRadius || 0.065;
+    const outerRadius = cockpit.steeringHitOuterRadius || 0.225;
+    if (pointerHit.radius < innerRadius || pointerHit.radius > outerRadius) return false;
+
+    const hits = cockpitSteeringRaycaster.intersectObject(cockpit.root, true);
+    const blockingHit = hits.find(hit =>
+      isVisibleInModelTree(hit.object, cockpit.root) &&
+      !isDescendantOf(hit.object, cockpit.steeringHitRoot)
+    );
+    // Do not steal touches from a cabin part that is actually in front of the
+    // wheel plane. Gaps in the rim and geometry behind it remain clickable.
+    if (blockingHit && blockingHit.distance < pointerHit.distance - 0.055) return false;
+    angle = pointerHit.angle;
+  } else {
+    // Porsche keeps its original first-visible-triangle hit test unchanged.
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
+    cockpitSteeringNdc.set(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1
+    );
+    cockpitSteeringRaycaster.setFromCamera(cockpitSteeringNdc, camera);
+    const hits = cockpitSteeringRaycaster.intersectObject(cockpit.root, true);
+    const firstVisibleHit = hits.find(hit => isVisibleInModelTree(hit.object, cockpit.root));
+    if (!firstVisibleHit || !isDescendantOf(firstVisibleHit.object, cockpit.steeringHitRoot)) return false;
+    angle = cockpitSteeringPointerAngle(event.clientX, event.clientY);
+    if (angle === null) return false;
+  }
+
+  if (event.cancelable) event.preventDefault();
+  event.stopPropagation();
+  steeringPointerId = event.pointerId;
+  steeringLastPointerAngle = null;
+  cockpitSteeringDrag = { pointerId: event.pointerId, lastAngle: angle };
+  try { canvas.setPointerCapture(event.pointerId); } catch (_) { /* Window listeners remain a fallback. */ }
+  return true;
+}
+
+function moveCockpitSteeringPointer(clientX, clientY) {
+  if (!cockpitSteeringDrag || !cockpit || !cockpit.active) return;
+  const nextAngle = cockpitSteeringPointerAngle(clientX, clientY);
+  if (nextAngle === null) return;
+
+  let delta = nextAngle - cockpitSteeringDrag.lastAngle;
+  if (delta > Math.PI) delta -= Math.PI * 2;
+  else if (delta < -Math.PI) delta += Math.PI * 2;
+  cockpitSteeringDrag.lastAngle = nextAngle;
+
+  steeringTarget = clamp(
+    steeringTarget + THREE.MathUtils.radToDeg(delta),
+    -STEERING_WHEEL_LIMIT,
+    STEERING_WHEEL_LIMIT
+  );
+}
+
+const cockpitLook = {
+  yaw: 0, pitch: -0.10, pointer: null, lastX: 0, lastY: 0, modelId: null
+};
+
+const COCKPIT_LOOK_DEFAULTS = {
+  laferrari: { yaw: 0, pitch: -0.10 },
+  porsche992: { yaw: 0, pitch: -0.08 }
+};
+const COCKPIT_LOOK_STORAGE_PREFIX = "fp-cockpit-camera-v1:";
+const _cqA = new THREE.Quaternion(), _cqB = new THREE.Quaternion(), _cEuler = new THREE.Euler(0, 0, 0, "YXZ");
+const _cockpitForward = new THREE.Vector3(), _cockpitUp = new THREE.Vector3();
+
+function cockpitLookStorageKey(modelId = cockpit?.modelId || cockpitLook.modelId) {
+  return modelId ? COCKPIT_LOOK_STORAGE_PREFIX + modelId : null;
+}
+
+function loadCockpitLook(modelId) {
+  const defaults = COCKPIT_LOOK_DEFAULTS[modelId] || COCKPIT_LOOK_DEFAULTS.laferrari;
+  cockpitLook.modelId = modelId;
+  cockpitLook.yaw = defaults.yaw;
+  cockpitLook.pitch = defaults.pitch;
+  cockpitLook.pointer = null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(cockpitLookStorageKey(modelId)) || "null");
+    if (saved && Number.isFinite(saved.yaw) && Number.isFinite(saved.pitch)) {
+      cockpitLook.yaw = clamp(saved.yaw, -1.95, 1.95);
+      cockpitLook.pitch = clamp(saved.pitch, -0.75, 0.62);
+    }
+  } catch (_) { /* Storage can be unavailable in private or restricted contexts. */ }
+}
+
+function saveCockpitLook() {
+  const key = cockpitLookStorageKey();
+  if (!key) return false;
+  try {
+    localStorage.setItem(key, JSON.stringify({ yaw: cockpitLook.yaw, pitch: cockpitLook.pitch }));
+    const statusText = document.getElementById("cockpitViewStatus");
+    if (statusText) statusText.textContent = "Cockpit view saved on this device.";
+    return true;
+  } catch (_) {
+    const statusText = document.getElementById("cockpitViewStatus");
+    if (statusText) statusText.textContent = "Camera view is active, but this browser blocked saving.";
+    return false;
+  }
+}
+
+function resetCockpitLook() {
+  const defaults = COCKPIT_LOOK_DEFAULTS[cockpit?.modelId || cockpitLook.modelId] || COCKPIT_LOOK_DEFAULTS.laferrari;
+  cockpitLook.yaw = defaults.yaw;
+  cockpitLook.pitch = defaults.pitch;
+  try {
+    const key = cockpitLookStorageKey();
+    if (key) localStorage.removeItem(key);
+  } catch (_) { /* Keep the default view for this session even without storage. */ }
+  const statusText = document.getElementById("cockpitViewStatus");
+  if (statusText) statusText.textContent = "Optimized default cockpit view restored.";
+}
+
+function adjustCockpitLook(direction, amount = 0.14) {
+  if (!cockpit) return;
+  if (direction === "left") cockpitLook.yaw = clamp(cockpitLook.yaw + amount, -1.95, 1.95);
+  if (direction === "right") cockpitLook.yaw = clamp(cockpitLook.yaw - amount, -1.95, 1.95);
+  if (direction === "up") cockpitLook.pitch = clamp(cockpitLook.pitch + amount * 0.72, -0.75, 0.62);
+  if (direction === "down") cockpitLook.pitch = clamp(cockpitLook.pitch - amount * 0.72, -0.75, 0.62);
+  saveCockpitLook();
+}
+
+function setCockpitCameraFov() {
+  if (!camera) return;
+  // Keep a wide, driver-like horizontal field of view on landscape screens;
+  // derive vertical FOV from the viewport so the mirrors and dash stay framed.
+  const horizontalFov = THREE.MathUtils.degToRad(124);
+  const aspect = Math.max(camera.aspect || 1, 0.35);
+  camera.fov = THREE.MathUtils.clamp(
+    THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(horizontalFov / 2) / aspect)),
+    60, 112
+  );
+  camera.updateProjectionMatrix();
+}
+
+function createPorscheLiveCluster(root, anchorFrame, cameraAnchorInFrame) {
+  let displaySurface = null;
+  root.traverse((object) => {
+    if (!displaySurface && object.isMesh && /DISPLAY_DISPLAY_0/i.test(object.name || "")) displaySurface = object;
+  });
+  if (!displaySurface) {
+    console.warn("Porsche dashboard display mesh was not found; live cockpit telemetry cannot be attached.");
+    return null;
+  }
+
+  root.updateMatrixWorld(true);
+  anchorFrame.updateMatrixWorld(true);
+  const displayBounds = new THREE.Box3().setFromObject(displaySurface);
+  if (displayBounds.isEmpty()) return null;
+  const displaySize = displayBounds.getSize(new THREE.Vector3());
+  const displayCenter = displayBounds.getCenter(new THREE.Vector3());
+  const cameraWorld = anchorFrame.localToWorld(cameraAnchorInFrame.clone());
+  const toCamera = cameraWorld.sub(displayCenter).normalize();
+  const displayQuaternion = displaySurface.getWorldQuaternion(new THREE.Quaternion());
+  const displayNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(displayQuaternion).normalize();
+  const frameQuaternion = anchorFrame.getWorldQuaternion(new THREE.Quaternion());
+  const localQuaternion = frameQuaternion.invert().multiply(displayQuaternion);
+  // Match the original display's exact mounting angle, then ensure its visible
+  // face points toward the driver's eye. Offset toward the eye to avoid z-fighting.
+  if (displayNormal.dot(toCamera) < 0) {
+    localQuaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI));
+  }
+  const overlayWorld = displayCenter.addScaledVector(toCamera, 0.0015);
+  const localCenter = anchorFrame.worldToLocal(overlayWorld);
+
+  const clusterCanvas = document.createElement("canvas");
+  clusterCanvas.width = 1024;
+  clusterCanvas.height = 384;
+  const tex = new THREE.CanvasTexture(clusterCanvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  const geometry = new THREE.PlaneGeometry(
+    Math.max(displaySize.x * 0.94, 0.16),
+    Math.max(displaySize.y * 0.88, 0.055)
+  );
+  const material = new THREE.MeshBasicMaterial({
+    map: tex, toneMapped: false, side: THREE.DoubleSide,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3
+  });
+  const screen = new THREE.Mesh(geometry, material);
+  screen.name = "Porsche_Cockpit_LiveTelemetry";
+  screen.position.copy(localCenter);
+  screen.quaternion.copy(localQuaternion);
+  screen.renderOrder = 5;
+  screen.frustumCulled = false;
+  anchorFrame.add(screen);
+
+  return { canvas: clusterCanvas, ctx: clusterCanvas.getContext("2d"), tex, screen, key: "" };
+}
+
+let cockpitMirrorFrame = 0;
+
+function splitMirrorGeometryIntoComponents(geometry) {
+  const position = geometry?.attributes?.position;
+  if (!position || position.count < 3) return [];
+  const sourceIndex = geometry.index;
+  const indexCount = sourceIndex ? sourceIndex.count : position.count;
+  if (indexCount < 3) return [];
+
+  const parent = new Int32Array(position.count);
+  for (let i = 0; i < parent.length; i++) parent[i] = i;
+  const find = (value) => {
+    let root = value;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[value] !== value) {
+      const next = parent[value];
+      parent[value] = root;
+      value = next;
+    }
+    return root;
+  };
+  const union = (a, b) => {
+    const ra = find(a), rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+  const triangles = [];
+  for (let i = 0; i + 2 < indexCount; i += 3) {
+    const a = sourceIndex ? sourceIndex.getX(i) : i;
+    const b = sourceIndex ? sourceIndex.getX(i + 1) : i + 1;
+    const c = sourceIndex ? sourceIndex.getX(i + 2) : i + 2;
+    triangles.push([a, b, c]);
+    union(a, b);
+    union(b, c);
+  }
+
+  const groups = new Map();
+  for (const triangle of triangles) {
+    const key = find(triangle[0]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(triangle);
+  }
+  return [...groups.values()].filter(component => component.length >= 2);
+}
+
+function createCockpitMirrorReflectors(root, modelId, eye) {
+  if (!root || !eye) return [];
+  root.updateWorldMatrix(true, true);
+
+  const sourceMeshes = modelId === "porsche992"
+    ? ["MIRROR_L_MIRROR_0", "MIRROR_R_MIRROR_0", "MIRROR_C_MIRROR_0"]
+        .map(name => root.getObjectByName(name)).filter(Boolean)
+    : modelId === "laferrari"
+      ? ["LaFerrari_int mirror_0", "LaFerrari_side mirrors_0"]
+          .map(name => root.getObjectByName(name)).filter(Boolean)
+      : [];
+
+  const entries = [];
+  const mirrors = [];
+  const eyeLocal = eye.position.clone();
+
+  for (const source of sourceMeshes) {
+    if (!source.isMesh || !source.geometry?.attributes?.position) continue;
+    const components = splitMirrorGeometryIntoComponents(source.geometry);
+    if (!components.length) continue;
+
+    const position = source.geometry.attributes.position;
+    const meshToRoot = new THREE.Matrix4().copy(root.matrixWorld).invert().multiply(source.matrixWorld);
+    const rootPoints = new Array(position.count);
+    const tempPoint = new THREE.Vector3();
+    for (let i = 0; i < position.count; i++) {
+      tempPoint.fromBufferAttribute(position, i).applyMatrix4(meshToRoot);
+      rootPoints[i] = tempPoint.clone();
+    }
+
+    const entry = { source, sourceVisible: source.visible, reflectors: [] };
+    components.forEach((triangles, componentIndex) => {
+      const used = new Set();
+      for (const triangle of triangles) for (const index of triangle) used.add(index);
+      const center = new THREE.Vector3();
+      for (const index of used) center.add(rootPoints[index]);
+      center.multiplyScalar(1 / used.size);
+
+      const normal = new THREE.Vector3();
+      const edgeA = new THREE.Vector3(), edgeB = new THREE.Vector3(), faceNormal = new THREE.Vector3();
+      for (const triangle of triangles) {
+        edgeA.copy(rootPoints[triangle[1]]).sub(rootPoints[triangle[0]]);
+        edgeB.copy(rootPoints[triangle[2]]).sub(rootPoints[triangle[0]]);
+        faceNormal.crossVectors(edgeA, edgeB);
+        if (faceNormal.lengthSq() > 1e-12) normal.add(faceNormal);
+      }
+      if (normal.lengthSq() < 1e-10) return;
+      normal.normalize();
+      const toEye = eyeLocal.clone().sub(center);
+      if (normal.dot(toEye) < 0) normal.negate();
+
+      const axisX = new THREE.Vector3(1, 0, 0);
+      axisX.addScaledVector(normal, -axisX.dot(normal));
+      if (axisX.lengthSq() < 1e-8) {
+        axisX.set(0, 1, 0).addScaledVector(normal, -normal.y);
+      }
+      axisX.normalize();
+      const axisY = new THREE.Vector3().crossVectors(normal, axisX).normalize();
+      axisX.crossVectors(axisY, normal).normalize();
+
+      const remap = new Map();
+      const vertices = [];
+      for (const index of used) {
+        const local = rootPoints[index].clone().sub(center);
+        remap.set(index, vertices.length / 3);
+        vertices.push(local.dot(axisX), local.dot(axisY), 0);
+      }
+      const indices = [];
+      let winding = 0;
+      for (const triangle of triangles) {
+        const a = remap.get(triangle[0]), b = remap.get(triangle[1]), c = remap.get(triangle[2]);
+        const ax = vertices[a * 3], ay = vertices[a * 3 + 1];
+        const bx = vertices[b * 3], by = vertices[b * 3 + 1];
+        const cx = vertices[c * 3], cy = vertices[c * 3 + 1];
+        winding += (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        indices.push(a, b, c);
+      }
+      if (winding < 0) {
+        for (let i = 0; i < indices.length; i += 3) {
+          const swap = indices[i + 1];
+          indices[i + 1] = indices[i + 2];
+          indices[i + 2] = swap;
+        }
+      }
+
+      const reflectorGeometry = new THREE.BufferGeometry();
+      reflectorGeometry.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+      reflectorGeometry.setIndex(indices);
+      reflectorGeometry.computeVertexNormals();
+      reflectorGeometry.computeBoundingSphere();
+
+      const orientation = new THREE.Matrix4().makeBasis(axisX, axisY, normal);
+      const reflector = new Reflector(reflectorGeometry, {
+        clipBias: 0.003,
+        textureWidth: 256,
+        textureHeight: 256,
+        color: 0xffffff
+      });
+      reflector.name = `Cockpit_${modelId}_Mirror_${source.name}_${componentIndex}`;
+      reflector.position.copy(center).addScaledVector(normal, 0.0012);
+      reflector.quaternion.setFromRotationMatrix(orientation);
+      reflector.visible = false;
+      reflector.frustumCulled = false;
+      reflector.renderOrder = 6;
+      root.add(reflector);
+      entry.reflectors.push(reflector);
+      mirrors.push(reflector);
+    });
+
+    if (entry.reflectors.length) entries.push(entry);
+  }
+
+  // Mirror-to-mirror recursion is prevented by hiding the other mirror planes
+  // during each capture. Stagger captures so mobile devices render one mirror
+  // texture per frame, with each view refreshed every few frames.
+  mirrors.forEach((reflector, mirrorIndex) => {
+    const renderReflection = reflector.onBeforeRender;
+    reflector.onBeforeRender = function (renderer, scene, activeCamera) {
+      if (!cockpit?.active) return;
+      const lastFrame = reflector.userData.cockpitMirrorLastFrame ?? -10000;
+      if (cockpitMirrorFrame - lastFrame < Math.max(1, mirrors.length)) return;
+      reflector.userData.cockpitMirrorLastFrame = cockpitMirrorFrame;
+      const previous = mirrors.map((other, index) => index === mirrorIndex ? null : other.visible);
+      for (let i = 0; i < mirrors.length; i++) if (i !== mirrorIndex) mirrors[i].visible = false;
+      try {
+        renderReflection.call(this, renderer, scene, activeCamera);
+      } finally {
+        for (let i = 0; i < mirrors.length; i++) {
+          if (i !== mirrorIndex) mirrors[i].visible = previous[i];
+        }
+      }
+    };
+  });
+
+  return entries;
+}
+
+function setCockpitMirrorMode(enabled) {
+  for (const entry of cockpit?.mirrorEntries || []) {
+    entry.source.visible = enabled ? false : entry.sourceVisible;
+    for (const reflector of entry.reflectors) reflector.visible = !!enabled;
+  }
+}
+
+function setupCockpit(root, modelId) {
+
+  cockpit = null;
+  if (!root) return;
+
+  /* Porsche 992 cockpit. Keep the actual steering-wheel mesh on a pivot so
+     it follows the same steering input as the front tyres. The GLB's wheel
+     axle is angled slightly downwards toward the driver. */
+  if (modelId === "porsche992") {
+    carPivot?.updateMatrixWorld(true);
+    root.updateMatrixWorld(true);
+
+    let wheelNode = root.getObjectByName("STEER_HR");
+    if (!wheelNode) {
+      root.traverse((object) => {
+        if (!wheelNode && /^steer_hr$/i.test(object.name || "")) wheelNode = object;
+      });
+    }
+
+    let wheelCenter = new THREE.Vector3();
+    let wheelBounds = null;
+    if (wheelNode) {
+      wheelNode.updateWorldMatrix(true, true);
+      wheelBounds = new THREE.Box3().setFromObject(wheelNode);
+      if (!wheelBounds.isEmpty()) wheelBounds.getCenter(wheelCenter);
+      else wheelNode.getWorldPosition(wheelCenter);
+    } else {
+      const bounds = new THREE.Box3().setFromObject(root);
+      bounds.getCenter(wheelCenter);
+      wheelCenter.y = bounds.min.y + (bounds.max.y - bounds.min.y) * 0.60;
+      wheelCenter.z -= 0.15;
+      console.warn("Porsche steering-wheel node was not found; using a fallback cockpit anchor.");
+    }
+
+    let steeringPivot = null;
+    const steeringAxis = new THREE.Vector3(0, -0.353, 0.936).normalize();
+    if (wheelNode && wheelBounds && !wheelBounds.isEmpty()) {
+      const originalWorld = wheelNode.matrixWorld.clone();
+      const pivotPosition = root.worldToLocal(wheelCenter.clone());
+      steeringPivot = new THREE.Group();
+      steeringPivot.name = "Porsche_Steering_Wheel_Pivot";
+      steeringPivot.position.copy(pivotPosition);
+      root.add(steeringPivot);
+      root.updateMatrixWorld(true);
+
+      const localMatrix = steeringPivot.matrixWorld.clone().invert().multiply(originalWorld);
+      if (wheelNode.parent) wheelNode.parent.remove(wheelNode);
+      steeringPivot.add(wheelNode);
+      wheelNode.matrixAutoUpdate = false;
+      wheelNode.matrix.copy(localMatrix);
+      wheelNode.matrixWorldNeedsUpdate = true;
+      root.updateMatrixWorld(true);
+    } else {
+      console.warn("Porsche steering-wheel pivot could not be created; cockpit steering animation is unavailable.");
+    }
+
+    /* Use the car-tilt frame so the camera stays attached during pitch and roll.
+       Place the eye just above and behind the wheel, not up in the roof. */
+    const anchorFrame = carTilt || carPivot || root;
+    const anchorInCar = anchorFrame.worldToLocal(wheelCenter.clone());
+    anchorInCar.y += 0.09;
+    anchorInCar.z -= 0.34;
+    const anchorWorld = anchorFrame.localToWorld(anchorInCar.clone());
+
+    const eye = new THREE.Object3D();
+    eye.name = "Porsche_Cockpit_eye";
+    eye.position.copy(root.worldToLocal(anchorWorld.clone()));
+    root.add(eye);
+
+    const occlusionMeshes = [];
+    root.traverse((object) => {
+      if (object.isMesh && /INT_GEO_COCKPIT_SUB0_INT_Occlusion_Inst_0/i.test(object.name || "")) {
+        occlusionMeshes.push({ object, visible: object.visible });
+      }
+    });
+
+    const forwardInCar = new THREE.Vector3(0, 0, 1);
+    const mirrorEntries = createCockpitMirrorReflectors(root, modelId, eye);
+    cockpit = {
+      active: false, modelId, root, spin: null, pivot: null, eye, glass: null,
+      glassOpacity: 1, cluster: createPorscheLiveCluster(root, anchorFrame, anchorInCar), cabinLight: null, materials: [],
+      porscheAnchor: true, anchorFrame, anchorInCar: anchorInCar.clone(),
+      forwardInCar, steeringPivot, steeringAxis,
+      steeringHitRoot: steeringPivot ? wheelNode : null, occlusionMeshes, mirrorEntries
+    };
+    loadCockpitLook(modelId);
+    drawCluster(true);
+    console.info("Porsche cockpit ready", {
+      steeringPivot: !!steeringPivot,
+      liveTelemetry: !!cockpit.cluster,
+      cameraAnchor: anchorInCar.toArray(),
+      occlusionMeshes: occlusionMeshes.length
+    });
+    return;
+  }
+
+  if (modelId !== "laferrari") return;
+
+  root.updateMatrixWorld(true);
+
+  const pivot = new THREE.Group();
+
+  pivot.name = "Cockpit_steeringPivot";
+
+  pivot.position.copy(WHEEL_CENTER);
+
+  const spin = new THREE.Group();
+
+  spin.name = "Cockpit_steeringSpin";
+
+  pivot.add(spin);
+
+  root.add(pivot);
+
+  const reach = new THREE.Box3().setFromCenterAndSize(WHEEL_CENTER, new THREE.Vector3(0.56, 0.56, 0.56));
+
+  const meshes = [];
+
+  root.traverse((o) => {
+ if (o.isMesh && !o.isSkinnedMesh && o.geometry && o.geometry.index) meshes.push(o);
+ }
+);
+
+  const box = new THREE.Box3(), p = new THREE.Vector3(), d = new THREE.Vector3(), c = new THREE.Vector3();
+
+  const v = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+
+  let wheelTris = 0, clusterTris = 0;
+
+  for (const mesh of meshes) {
+
+    const geo = mesh.geometry;
+
+    if (!geo.boundingBox) geo.computeBoundingBox();
+
+    box.copy(geo.boundingBox).applyMatrix4(mesh.matrixWorld);
+
+    if (!box.intersectsBox(reach) && !box.intersectsBox(CLUSTER_BOX)) continue;
+
+    const isStickers = mesh.material && mesh.material.name === "Inside_stickers";
+
+    const pos = geo.attributes.position, idx = geo.index.array;
+
+    const rest = [], wheel = [];
+
+    for (let i = 0;
+ i < idx.length;
+ i += 3) {
+
+      c.set(0, 0, 0);
+
+      for (let k = 0;
+ k < 3;
+ k++) {
+
+        v[k].fromBufferAttribute(pos, idx[i + k]).applyMatrix4(mesh.matrixWorld);
+
+        c.add(v[k]);
+
+      }
+
+      c.multiplyScalar(1 / 3);
+
+      d.copy(c).sub(WHEEL_CENTER);
+
+      const axial = d.dot(WHEEL_AXIS);
+
+      const radial = d.addScaledVector(WHEEL_AXIS, -axial).length();
+
+      if (axial > WHEEL_BACK && axial < WHEEL_FRONT && radial < WHEEL_RADIUS) {
+
+        wheel.push(idx[i], idx[i + 1], idx[i + 2]);
+
+      }
+ else if (isStickers && CLUSTER_BOX.containsPoint(c)) {
+
+        clusterTris++;
+
+      }
+ else {
+
+        rest.push(idx[i], idx[i + 1], idx[i + 2]);
+
+      }
+
+    }
+
+    if (wheel.length === 0 && rest.length === idx.length) continue;
+
+    if (wheel.length) {
+
+      const wg = geo.clone();
+
+      wg.setIndex(new THREE.BufferAttribute(new Uint32Array(wheel), 1));
+
+      wg.applyMatrix4(mesh.matrixWorld);
+
+      wg.translate(-WHEEL_CENTER.x, -WHEEL_CENTER.y, -WHEEL_CENTER.z);
+
+      const wm = new THREE.Mesh(wg, mesh.material);
+
+      wm.name = "Cockpit_wheel_" + mesh.name;
+
+      wm.castShadow = wm.receiveShadow = false;
+
+      wm.frustumCulled = false;
+
+      spin.add(wm);
+
+      wheelTris += wheel.length / 3;
+
+    }
+
+    geo.setIndex(new THREE.BufferAttribute(new Uint32Array(rest), 1));
+
+  }
+
+  /* Cabin materials: lift the pure-black plastics so the interior has depth */
+  const cabin = new THREE.Box3(new THREE.Vector3(-0.72, 0.08, -1.3), new THREE.Vector3(0.72, 1.1, 0.4));
+
+  const cloned = new Map();
+
+  root.traverse((o) => {
+
+    if (!o.isMesh || !o.material || o.name.startsWith("Cockpit_wheel_")) return;
+
+    const m = o.material;
+
+    if (Array.isArray(m) || m.map || !m.color) return;
+
+    if (m.color.r + m.color.g + m.color.b > 0.06) return;
+
+    if (m.transparent) return;
+
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+
+    box.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+
+    if (!cabin.containsBox(box)) return;
+
+    let nm = cloned.get(m);
+
+    if (!nm) {
+
+      nm = m.clone();
+
+      nm.color.setHex(0x23252a);
+
+      nm.roughness = 0.62;
+
+      nm.metalness = 0.04;
+
+      nm.envMapIntensity = 1.7;
+
+      cloned.set(m, nm);
+
+    }
+
+    o.material = nm;
+
+  }
+);
+
+  /* Wheel parts are created before this pass;
+ give them the same lifted plastics */
+  spin.traverse((o) => {
+
+    if (!o.isMesh) return;
+
+    const m = o.material;
+
+    if (m.map || !m.color || m.color.r + m.color.g + m.color.b > 0.06 || m.transparent) return;
+
+    let nm = cloned.get(m);
+
+    if (!nm) {
+
+      nm = m.clone();
+
+      nm.color.setHex(0x23252a);
+
+      nm.roughness = 0.58;
+
+      nm.metalness = 0.04;
+
+      nm.envMapIntensity = 1.7;
+
+      cloned.set(m, nm);
+
+    }
+
+    o.material = nm;
+
+  }
+);
+
+  root.traverse((o) => {
+
+    if (o.isMesh && o.material && o.material.name === "int_mirror") {
+
+      const mm = o.material.clone();
+
+      mm.color.setHex(0x6f8191);
+
+      mm.roughness = 0.18;
+
+      mm.metalness = 0.55;
+
+      mm.envMapIntensity = 1.2;
+
+      cloned.set(o.material, mm);
+
+      o.material = mm;
+
+    }
+
+  }
+);
+
+  let glass = null;
+
+  root.traverse((o) => {
+ if (o.isMesh && o.material && o.material.name === "Glasses") glass = o.material;
+ }
+);
+
+  /* Live digital instrument cluster */
+  const canvasEl = document.createElement("canvas");
+
+  canvasEl.width = 1024;
+
+  canvasEl.height = Math.round(1024 * CLUSTER_SIZE.h / CLUSTER_SIZE.w);
+
+  const tex = new THREE.CanvasTexture(canvasEl);
+
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  tex.anisotropy = 4;
+
+  const screen = new THREE.Mesh(
+    new THREE.PlaneGeometry(CLUSTER_SIZE.w, CLUSTER_SIZE.h),
+    new THREE.MeshBasicMaterial({
+ map: tex, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }
+),
+  );
+
+  screen.name = "Cockpit_clusterScreen";
+
+  screen.position.copy(CLUSTER_CENTER);
+
+  root.add(screen);
+
+  const eye = new THREE.Object3D();
+
+  eye.name = "Cockpit_eye";
+
+  eye.position.copy(COCKPIT_EYE);
+
+  root.add(eye);
+
+  const mirrorEntries = createCockpitMirrorReflectors(root, modelId, eye);
+
+  const cabinLight = new THREE.PointLight(0xfff2e0, 2.2, 2.6, 1.6);
+
+  cabinLight.position.set(-0.2, 0.98, -0.35);
+
+  root.add(cabinLight);
+
+  cockpit = {
+    active: false, modelId, root, spin, pivot, eye, glass,
+    steeringPivot: pivot,
+    steeringHitRoot: wheelTris > 0 ? spin : null,
+    steeringHitInnerRadius: 0.065,
+    steeringHitOuterRadius: 0.225,
+    mirrorEntries,
+    glassOpacity: glass ? glass.opacity : 1,
+    cluster: { canvas: canvasEl, ctx: canvasEl.getContext("2d"), tex, screen, key: "" },
+    cabinLight, materials: [...cloned.values()]
+  };
+
+  loadCockpitLook(modelId);
+  drawCluster(true);
+
+  console.info("Cockpit ready:", {
+ wheelTriangles: wheelTris, clusterTrianglesRemoved: clusterTris }
+);
+
+}
+
+
+function drawCluster(force) {
+
+  if (!cockpit || !cockpit.cluster) return;
+
+  const cl = cockpit.cluster, g = cl.ctx, W = cl.canvas.width, H = cl.canvas.height;
+
+  const kmh = Math.round(Math.abs(vehicleSpeed) * 3.6);
+
+  const rpm = Math.round(engineRPM / 25) * 25;
+
+  const run = engineStarting ? "S" : engineStalled ? "X" : engineRunning ? "R" : "O";
+
+  const gl = gearLabel(gear);
+
+  const key = kmh + "|" + rpm + "|" + gl + "|" + run;
+
+  if (!force && key === cl.key) return;
+
+  cl.key = key;
+
+  const font = '"Space Grotesk","Inter","Segoe UI",Arial,sans-serif';
+
+  g.clearRect(0, 0, W, H);
+
+  const bg = g.createLinearGradient(0, 0, 0, H);
+
+  bg.addColorStop(0, "#04060a");
+ bg.addColorStop(1, "#0b0f16");
+
+  g.fillStyle = bg;
+ g.fillRect(0, 0, W, H);
+
+  /* shift light bar */
+  const n = 28, bx = 56, bw = W - 112, gap = 6, sw = (bw - gap * (n - 1)) / n;
+
+  const lit = Math.round(clamp(rpm / REDLINE_RPM, 0, 1) * n);
+
+  for (let i = 0;
+ i < n;
+ i++) {
+
+    const hot = i / n;
+
+    g.fillStyle = i < lit ? (hot < 0.55 ? "#2fe0a4" : hot < 0.8 ? "#ffc247" : "#ff3b3b") : "#171c25";
+
+    g.fillRect(bx + i * (sw + gap), 26, sw, 34);
+
+  }
+
+  g.textBaseline = "alphabetic";
+
+  /* speed (left) */
+  g.textAlign = "right";
+
+  g.fillStyle = "#f2f5f8";
+ g.font = "700 150px " + font;
+
+  g.fillText(String(kmh), 330, 250);
+
+  g.fillStyle = "#7f8a99";
+ g.font = "600 38px " + font;
+
+  g.fillText("km/h", 330, 306);
+
+  /* rev ring + gear (centre) */
+  const cx = W / 2, cy = 190, R = 108;
+
+  g.lineWidth = 16;
+ g.lineCap = "round";
+
+  g.strokeStyle = "#151a22";
+ g.beginPath();
+ g.arc(cx, cy, R, Math.PI * 0.75, Math.PI * 2.25);
+ g.stroke();
+
+  const f = clamp(rpm / REDLINE_RPM, 0, 1);
+
+  if (f > 0.005) {
+
+    g.strokeStyle = f < 0.78 ? "#2fe0a4" : f < 0.92 ? "#ffc247" : "#ff3b3b";
+
+    g.beginPath();
+ g.arc(cx, cy, R, Math.PI * 0.75, Math.PI * (0.75 + 1.5 * f));
+ g.stroke();
+
+  }
+
+  g.textAlign = "center";
+
+  g.fillStyle = gear < 0 ? "#ff6a4d" : gear === 0 ? "#ffc247" : "#ffffff";
+
+  g.font = "700 150px " + font;
+
+  g.fillText(gl, cx, cy + 52);
+
+  /* rpm (right) */
+  g.textAlign = "left";
+
+  g.fillStyle = "#f2f5f8";
+ g.font = "700 92px " + font;
+
+  g.fillText(rpm.toLocaleString("en-US"), 700, 250);
+
+  g.fillStyle = "#7f8a99";
+ g.font = "600 38px " + font;
+
+  g.fillText("RPM", 700, 306);
+
+  /* engine state */
+  const label = run === "R" ? "ENGINE ON" : run === "S" ? "STARTING" : run === "X" ? "STALLED" : "ENGINE OFF";
+
+  g.fillStyle = run === "R" ? "#2fe0a4" : run === "S" ? "#ffc247" : "#ff6a4d";
+
+  g.beginPath();
+ g.arc(716, 334, 8, 0, Math.PI * 2);
+ g.fill();
+
+  g.font = "600 26px " + font;
+ g.fillText(label, 734, 343);
+
+  cl.tex.needsUpdate = true;
+
+}
+
+
+/* The cockpit steering wheel uses the exact same smoothed steering angle as
+   the third-person front-wheel rig. Keep this separate from camera updates so
+   its animation stays live in both camera modes. */
+function updateCockpitSteering() {
+  if (!cockpit) return;
+
+  const wheelAngle = -THREE.MathUtils.degToRad(steeringAngle);
+  if (cockpit.steeringPivot && cockpit.steeringAxis) {
+    cockpit.steeringPivot.quaternion.setFromAxisAngle(cockpit.steeringAxis, wheelAngle);
+  } else if (cockpit.spin) {
+    cockpit.spin.quaternion.setFromAxisAngle(WHEEL_AXIS, wheelAngle);
+  }
+}
+
+function updateCockpit(dt) {
+  if (!cockpit) return;
+
+  updateCockpitSteering();
+  drawCluster(false);
+  if (!cockpit.active) return;
+
+  let forward;
+  let up;
+  if (cockpit.porscheAnchor && cockpit.anchorInCar && cockpit.anchorFrame) {
+    // Porsche uses the car-tilt frame so the camera follows pitch and roll.
+    const frame = cockpit.anchorFrame;
+    frame.updateMatrixWorld(true);
+    camera.position.copy(frame.localToWorld(cockpit.anchorInCar.clone()));
+    frame.getWorldQuaternion(_cqA);
+    forward = cockpit.forwardInCar || new THREE.Vector3(0, 0, 1);
+    _cockpitForward.copy(forward).applyQuaternion(_cqA).normalize();
+    _cockpitUp.set(0, 1, 0).applyQuaternion(_cqA).normalize();
+  } else {
+    cockpit.eye.updateWorldMatrix(true, false);
+    cockpit.eye.getWorldPosition(camera.position);
+    cockpit.eye.getWorldQuaternion(_cqA);
+    // Three.js cameras look down local -Z; the model has been aligned so this
+    // is the vehicle's forward direction for the LaFerrari cockpit.
+    _cockpitForward.set(0, 0, -1).applyQuaternion(_cqA).normalize();
+    _cockpitUp.set(0, 1, 0).applyQuaternion(_cqA).normalize();
+  }
+
+  camera.up.copy(_cockpitUp);
+  const target = camera.position.clone().addScaledVector(_cockpitForward, 8);
+  camera.lookAt(target);
+
+  // Keep a subtle steering-induced head lean while applying the saved driver look.
+  const lean = clamp(steeringAngle / STEERING_WHEEL_LIMIT, -1, 1) * 0.025;
+  _cEuler.set(cockpitLook.pitch, cockpitLook.yaw - lean, 0, "YXZ");
+  _cqB.setFromEuler(_cEuler);
+  camera.quaternion.multiply(_cqB);
+  camera.up.copy(_cockpitUp);
+}
+
+
+function setCockpit(on, silent) {
+
+  if (!camera || !orbit) return false;
+
+  if (on) {
+
+    if (!cockpit || !cockpit.eye) {
+
+      if (!silent && driveMsg) {
+
+        driveMsg.textContent = "1st-person view is not available for this vehicle";
+
+        driveMsg.className = "drive-msg show warn";
+
+        setTimeout(() => driveMsg.classList.remove("show"), 2200);
+
+      }
+
+      return false;
+
+    }
+
+    cockpit.active = true;
+    setCockpitMirrorMode(true);
+    if (appShell) {
+      appShell.dataset.camera = "first-person";
+      appShell.dataset.cockpitSteering = cockpit.steeringHitRoot ? "model" : "fallback";
+    }
+    drawCluster(true);
+
+    orbit.enabled = false;
+
+    orbit.autoRotate = false;
+
+    autoButton.classList.remove("active");
+
+    autoButton.textContent = "Auto rotate";
+
+    chaseCam = false;
+
+    camera.near = 0.03;
+    setCockpitCameraFov();
+
+    if (cockpit.glass) cockpit.glass.opacity = Math.min(cockpit.glassOpacity, 0.16);
+    for (const entry of cockpit.occlusionMeshes || []) entry.object.visible = false;
+
+    cockpitLook.pointer = null;
+
+  }
+ else {
+
+    if (appShell) {
+      appShell.dataset.camera = "third-person";
+      delete appShell.dataset.cockpitSteering;
+    }
+    if (cockpit) {
+
+      cockpit.active = false;
+      setCockpitMirrorMode(false);
+
+      if (cockpit.glass) cockpit.glass.opacity = cockpit.glassOpacity;
+      for (const entry of cockpit.occlusionMeshes || []) entry.object.visible = entry.visible;
+
+    }
+
+    orbit.enabled = true;
+
+    camera.near = 0.1;
+
+    camera.up.set(0, 1, 0);
+
+    camera.fov = 45;
+
+    camera.updateProjectionMatrix();
+
+    if (carPivot) resetCameraBehindCar();
+
+    chaseCam = true;
+
+  }
+
+  document.getElementById("chaseCam")?.classList.toggle("active", !on && chaseCam);
+
+  document.getElementById("cockpitCam")?.classList.toggle("active", !!on);
+
+  const quick = document.getElementById("cockpitToggle");
+
+  if (quick) {
+ quick.classList.toggle("active", !!on);
+ quick.textContent = on ? "Chase view" : "Cockpit view";
+ }
+
+  return true;
+
+}
+
+
+function cockpitDispose() {
+
+  cockpitSteeringDrag = null;
+  if (cockpit && cockpit.active) setCockpit(false, true);
+
+  if (cockpit) {
+
+    if (cockpit.cluster) {
+      cockpit.cluster.screen?.parent?.remove(cockpit.cluster.screen);
+      cockpit.cluster.tex?.dispose();
+      cockpit.cluster.screen?.material?.dispose();
+      cockpit.cluster.screen?.geometry?.dispose();
+    }
+
+    if (cockpit.materials) for (const m of cockpit.materials) m.dispose();
+
+    for (const entry of cockpit.mirrorEntries || []) {
+      entry.source.visible = entry.sourceVisible;
+      for (const reflector of entry.reflectors) {
+        reflector.parent?.remove(reflector);
+        reflector.dispose?.();
+        reflector.geometry?.dispose();
+        reflector.material?.dispose();
+      }
+    }
+
+    if (cockpit.cabinLight && cockpit.root) cockpit.root.remove(cockpit.cabinLight);
+
+  }
+
+  cockpit = null;
+
+}
+
+
+canvas.addEventListener("pointerdown", (e) => {
+
+  if (!cockpit || !cockpit.active || cockpitLook.pointer !== null) return;
+
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+
+  // A press on the visible, model-authentic steering wheel steers the car;
+  // a press anywhere else keeps the existing driver-look gesture.
+  if (beginCockpitSteering(e)) return;
+
+  cockpitLook.pointer = e.pointerId;
+
+  cockpitLook.lastX = e.clientX;
+
+  cockpitLook.lastY = e.clientY;
+
+  try {
+ canvas.setPointerCapture(e.pointerId);
+ }
+ catch (_) {
+}
+
+}
+);
+
+canvas.addEventListener("pointermove", (e) => {
+  if (!cockpit || !cockpit.active || e.pointerId !== cockpitLook.pointer) return;
+  const dx = e.clientX - cockpitLook.lastX;
+  const dy = e.clientY - cockpitLook.lastY;
+  cockpitLook.lastX = e.clientX;
+  cockpitLook.lastY = e.clientY;
+  // A right/down finger drag looks right/down, matching the directional pad.
+  cockpitLook.yaw = clamp(cockpitLook.yaw - dx * 0.0042, -1.95, 1.95);
+  cockpitLook.pitch = clamp(cockpitLook.pitch - dy * 0.0036, -0.75, 0.62);
+}
+);
+
+const endCockpitLook = (e) => {
+
+  if (e.pointerId !== cockpitLook.pointer) return;
+
+  cockpitLook.pointer = null;
+  saveCockpitLook();
+}
+;
+
+canvas.addEventListener("pointerup", endCockpitLook);
+canvas.addEventListener("pointercancel", endCockpitLook);
+canvas.addEventListener("lostpointercapture", endCockpitLook);
+window.addEventListener("pagehide", saveCockpitLook);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && cockpit) saveCockpitLook();
+});
+
+/* Leave cockpit before the other camera buttons run their own logic */
+for (const id of ["chaseCam", "topView"]) {
+
+  document.getElementById(id)?.addEventListener("click", (e) => {
+
+    if (!cockpit || !cockpit.active) return;
+
+    setCockpit(false, true);
+
+    if (id === "chaseCam") e.stopImmediatePropagation();
+
+  }
+, true);
+
+}
+
+document.getElementById("resetView")?.addEventListener("click", () => {
+
+  if (cockpit && cockpit.active) setCockpit(false, true);
+
+}
+, true);
+
+
+// Driver look controls also work from the settings sheet. Dragging the 3D
+// viewport remains the main touch gesture; these buttons make small precise
+// adjustments easier on phones and tablets.
+for (const [id, direction] of [
+  ["cockpitLookLeft", "left"], ["cockpitLookRight", "right"],
+  ["cockpitLookUp", "up"], ["cockpitLookDown", "down"]
+]) {
+  document.getElementById(id)?.addEventListener("click", () => adjustCockpitLook(direction));
+}
+
+document.getElementById("saveCockpitView")?.addEventListener("click", () => saveCockpitLook());
+document.getElementById("resetCockpitView")?.addEventListener("click", () => resetCockpitLook());
+
+document.getElementById("cockpitCam")?.addEventListener("click", () => setCockpit(!(cockpit && cockpit.active)));
+
+document.getElementById("cockpitToggle")?.addEventListener("click", () => setCockpit(!(cockpit && cockpit.active)));
+
+window.addEventListener("keydown", (e) => {
+
+  if (currentExperience === "menu" || e.repeat) return;
+
+  if (e.code === getBoundKeyCode('cameraCockpit')) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    setCockpit(!(cockpit && cockpit.active));
+    return;
+  }
+
+  if (cockpit && cockpit.active) {
+    const directions = {
+      ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
+      [getBoundKeyCode('cockpitLookLeft')]: 'left',
+      [getBoundKeyCode('cockpitLookRight')]: 'right',
+      [getBoundKeyCode('cockpitLookUp')]: 'up',
+      [getBoundKeyCode('cockpitLookDown')]: 'down'
+    };
+    if (directions[e.code]) {
+      e.preventDefault();
+      e.stopImmediatePropagation(); // Do not let the driving keyboard handler steer or accelerate.
+      adjustCockpitLook(directions[e.code], 0.10);
+      return;
+    }
+  }
+
+  if (e.code === getBoundKeyCode('cameraChase') && cockpit && cockpit.active) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    setCockpit(false, true);
+  }
+
+}
+, true);
+
+window.__cockpit = {
+ get state() {
+ return cockpit;
+ }
+, set: setCockpit, look: cockpitLook }
+;
+
+/* =================== END COCKPIT VIEW =================== */
+
+function animate(time){
+
+requestAnimationFrame(animate);
+
+if(document.hidden){
+lastFrame=time;
+return;
+}
+
+if(!loaded||!renderer||!scene||!camera)return;
+
+if(trackComponentsViewerActive){
+lastFrame=time;
+return;
+}
+
+const rawFrameDeltaMs=lastFrame?time-lastFrame:1000/60;
+const frameDeltaMs=rawFrameDeltaMs>100?1000/60:rawFrameDeltaMs;
+const dt=clamp(frameDeltaMs/1000,0,0.05);
+
+lastFrame=time;
+updateAdaptiveRenderScale(time,frameDeltaMs);
+
+throttle=smooth(throttle,throttleTarget,5.5,dt);
+
+brake=smooth(brake,brakeTarget,8.5,dt);
+
+const desiredSteering=steeringPointerId!==null
+?steeringTarget
+:(tiltSteeringEnabled?tiltSteeringValue
+ :(keyboardSteering.size?(keyboardSteering.has('left')&&keyboardSteering.has('right')?0:keyboardSteering.has('left')?-KEYBOARD_STEERING_ANGLE:KEYBOARD_STEERING_ANGLE):0));
+
+steeringAngle=smooth(steeringAngle,desiredSteering,steeringPointerId!==null||keyboardSteering.size||tiltSteeringEnabled?10:6.5,dt);
+
+updateAuto(dt);
+
+updateClutch(dt);
+
+updateGearbox(dt);
+
+updateDrivetrain(dt);
+
+updateMotion(dt);
+
+if(time-lastTrackPositionPublish>=33){
+  lastTrackPositionPublish=time;
+  publishTrackPlayerPosition();
+}
+
+SND.update(dt);
+
+updateScreenShake(dt,time);
+
+updateDamageVisuals(time);
+
+const wheelAngularVelocity=clamp(vehicleSpeed/Math.max(wheelRadius,0.12),-300,300);
+
+wheelSpinAngle-=wheelAngularVelocity*dt;
+
+if(mpClient?.room){
+
+mpClient.update(time,{
+
+x:carPos.x,z:carPos.z,heading:carHeading,speed:vehicleSpeed,
+yawRate:currentYawRate,steering:steeringAngle,wheelSpin:wheelSpinAngle,
+wheelSpinRate:-wheelAngularVelocity,pitch:pitchAngle,roll:rollAngle,
+gear,throttle,brake,rpm:engineRPM,engineRunning,damage:vehicleDamage
+}
+);
+
+updateRemoteCars(mpClient.getRemoteStates(time-100));
+
+}
+
+if(Math.abs(wheelSpinAngle)>1_000_000){
+
+wheelSpinAngle%=Math.PI*2;
+
+}
+
+applyWheelRotations();
+
+if(time-lastUiRenderTime>=50){
+  lastUiRenderTime=time;
+  renderControlUI();
+}
+
+updateCockpit(dt);
+
+if(!(cockpit&&cockpit.active) && (!chaseCam || orbitDragging || orbit.autoRotate || orbitDampingFrames>0)){
+  orbit.update();
+  if(orbitDampingFrames>0)orbitDampingFrames--;
+}
+
+cockpitMirrorFrame++;
+renderer.render(scene,camera);
+
+}
+
+function resize(){
+
+if(!renderer||!camera)return;
+
+const width=Math.max(1,stage.clientWidth);
+
+const height=Math.max(1,stage.clientHeight);
+
+renderer.setSize(width,height,false);
+
+camera.aspect=width/height;
+
+if (cockpit && cockpit.active) setCockpitCameraFov();
+else camera.updateProjectionMatrix();
+
+}
+
+steeringWheel.addEventListener('pointerdown',event=>{
+
+if(event.pointerType==='mouse'&&event.button!==0)return;
+
+if(event.cancelable)event.preventDefault();
+event.stopPropagation();
+
+steeringPointerId=event.pointerId;
+beginSteeringPointer(event.clientX,event.clientY);
+
+// Capture keeps the drag active if the finger leaves the wheel's circular rim.
+try{steeringWheel.setPointerCapture(event.pointerId);}catch(_){/* Window listeners remain as a fallback. */}
+
+steeringWheel.focus({preventScroll:true});
+
+}
+);
+
+steeringWheel.addEventListener('keydown',event=>{
+
+if(event.key==='ArrowLeft'){
+
+event.preventDefault();
+event.stopPropagation();
+steeringTarget=clamp(steeringTarget-STEERING_WHEEL_LIMIT*(12/135),-STEERING_WHEEL_LIMIT,STEERING_WHEEL_LIMIT);
+
+steeringPointerId=-1;
+
+}
+else if(event.key==='ArrowRight'){
+
+event.preventDefault();
+event.stopPropagation();
+steeringTarget=clamp(steeringTarget+STEERING_WHEEL_LIMIT*(12/135),-STEERING_WHEEL_LIMIT,STEERING_WHEEL_LIMIT);
+
+steeringPointerId=-1;
+
+}
+else if(event.key==='Home'){
+
+event.preventDefault();
+event.stopPropagation();
+steeringTarget=0;
+steeringPointerId=null;
+steeringLastPointerAngle=null;
+
+}
+
+}
+);
+
+accelerator.addEventListener('pointerdown',event=>{
+
+if(event.pointerType==='touch'||(event.pointerType==='mouse'&&event.button!==0))return;
+
+event.preventDefault();
+
+acceleratorPointers.add(event.pointerId);
+
+syncPedalTargets();
+
+}
+);
+
+accelerator.addEventListener('contextmenu',event=>event.preventDefault());
+
+brakePedal.addEventListener('pointerdown',event=>{
+
+if(event.pointerType==='touch'||(event.pointerType==='mouse'&&event.button!==0))return;
+
+event.preventDefault();
+
+brakePointers.add(event.pointerId);
+
+syncPedalTargets();
+
+}
+);
+
+brakePedal.addEventListener('contextmenu',event=>event.preventDefault());
+
+window.addEventListener('keydown',event=>{
+  if(currentExperience==='menu'||event.defaultPrevented||document.getElementById('toolsPanel')?.classList.contains('is-open'))return;
+  const target=event.target;
+  if(target?.closest?.('input, textarea, select, [contenteditable="true"]'))return;
+
+  const bindings=getKeyboardBindings();
+  const action=key=>bindings[key]===event.code;
+  const prevent=()=>{if(event.cancelable)event.preventDefault();};
+
+  if(action('clutch')){
+    prevent();
+    clutchKey=true;
+    return;
+  }
+  if(action('accelerate')||event.code==='ArrowUp'){
+    prevent();
+    keyboardThrottlePressed=true;
+    syncPedalTargets();
+    return;
+  }
+  if(action('brake')||event.code==='ArrowDown'){
+    prevent();
+    keyboardBrakePressed=true;
+    syncPedalTargets();
+    return;
+  }
+  if(action('steerLeft')||event.code==='ArrowLeft'){
+    prevent();
+    keyboardSteering.add('left');
+    return;
+  }
+  if(action('steerRight')||event.code==='ArrowRight'){
+    prevent();
+    keyboardSteering.add('right');
+    return;
+  }
+
+  if(event.repeat)return;
+  let requestedGear=null;
+  if(action('reverse'))requestedGear=-1;
+  else if(action('neutral'))requestedGear=0;
+  else {
+    for(let g=1;g<=6;g++)if(action(`gear${g}`)){requestedGear=g;break;}
+  }
+  if(requestedGear!==null){
+    prevent();
+    // A direct numbered gear selection is an explicit request for manual mode.
+    if(autoGear){autoGear=false;autoClutch=false;syncAutoGearButton();}
+    requestGear(requestedGear);
+    return;
+  }
+
+  if(action('startEngine')){
+    prevent();
+    requestEngineStart();
+    return;
+  }
+}, { passive:false });
+
+window.addEventListener('keyup',event=>{
+  const bindings=getKeyboardBindings();
+  const action=key=>bindings[key]===event.code;
+  if(action('clutch'))clutchKey=false;
+  if(action('accelerate')||event.code==='ArrowUp')keyboardThrottlePressed=false;
+  if(action('brake')||event.code==='ArrowDown')keyboardBrakePressed=false;
+  if(action('steerLeft')||event.code==='ArrowLeft')keyboardSteering.delete('left');
+  if(action('steerRight')||event.code==='ArrowRight')keyboardSteering.delete('right');
+  syncPedalTargets();
+});
+
+window.addEventListener('blur',()=>{
+
+keyboardThrottlePressed=false;
+keyboardBrakePressed=false;
+throttleTarget=0;
+
+brakeTarget=0;
+
+keyboardSteering.clear();
+
+steeringPointerId=null;
+
+steeringLastPointerAngle=null;
+
+cockpitSteeringDrag=null;
+
+steeringTarget=0;
+
+}
+);
+
+document.addEventListener('visibilitychange',()=>{
+
+if(document.hidden){
+
+keyboardThrottlePressed=false;
+keyboardBrakePressed=false;
+throttleTarget=0;
+
+brakeTarget=0;
+
+keyboardSteering.clear();
+
+steeringPointerId=null;
+
+steeringLastPointerAngle=null;
+
+cockpitSteeringDrag=null;
+
+steeringTarget=0;
+
+}
+
+}
+);
+
+carSelector.addEventListener('change',async()=>{
+
+await loadCarModel(carSelector.value);
+
+if(mpClient?.room){
+
+resetCar();
+
+mpClient.updateProfile({
+name:document.getElementById('mpPlayerName')?.value,modelId:activeModelId}
+);
+
+}
+
+}
+);
+
+document.getElementById('rotateLeft').addEventListener('click',()=>{
+
+if(!orbit)return;
+orbit.rotateLeft(Math.PI/4);
+orbit.update();
+
+}
+);
+
+document.getElementById('rotateRight').addEventListener('click',()=>{
+
+if(!orbit)return;
+orbit.rotateLeft(-Math.PI/4);
+orbit.update();
+
+}
+);
+
+document.getElementById('zoomIn').addEventListener('click',()=>{
+
+if(!orbit)return;
+orbit.dollyIn(1.18);
+orbit.update();
+
+}
+);
+
+document.getElementById('zoomOut').addEventListener('click',()=>{
+
+if(!orbit)return;
+orbit.dollyOut(1.18);
+orbit.update();
+
+}
+);
+
+document.getElementById('topView').addEventListener('click',()=>{
+
+if(!orbit||!camera)return;
+
+const distance=camera.position.distanceTo(orbit.target);
+
+camera.position.set(orbit.target.x,orbit.target.y+distance*1.25,orbit.target.z+0.001);
+
+setChase(false);
+
+camera.up.set(0,0,-1);
+
+camera.lookAt(orbit.target);
+
+orbit.update();
+
+}
+);
+
+document.getElementById('resetView').addEventListener('click',()=>{
+
+if(!orbit||!camera)return;
+
+camera.up.set(0,1,0);
+
+resetCameraBehindCar();
+
+setChase(true);
+
+orbit.autoRotate=false;
+
+autoButton.classList.remove('active');
+
+autoButton.textContent='Auto rotate';
+
+orbit.update();
+
+}
+);
+
+autoButton.addEventListener('click',()=>{
+
+if(!orbit)return;
+
+orbit.autoRotate=!orbit.autoRotate;
+
+autoButton.classList.toggle('active',orbit.autoRotate);
+
+autoButton.textContent=orbit.autoRotate?'Stop rotation':'Auto rotate';
+
+}
+);
+
+document.getElementById('fullscreen').addEventListener('click',async()=>{
+
+try{
+
+if(!document.fullscreenElement)await document.querySelector('.app').requestFullscreen();
+
+else await document.exitFullscreen();
+
+}
+catch(err){
+
+loadSub.textContent='Full screen is not available in this browser.';
+
+}
+
+}
+);
+
+document.getElementById('chaseCam').addEventListener('click',()=>setChase(!chaseCam));
+
+document.getElementById('resetCar').addEventListener('click',resetCar);
+
+document.getElementById('autoGear').addEventListener('click',()=>{
+
+autoGear=!autoGear;
+
+if(autoGear)setRange(gear<0?'R':'D');
+
+syncAutoGearButton();
+
+}
+);
+
+document.getElementById('rangeBtn').addEventListener('click',()=>setRange(autoRange==='D'?'N':autoRange==='N'?'R':'D'));
+
+document.querySelectorAll('[data-auto-range]').forEach(button=>{
+  button.addEventListener('click',()=>{
+    if(autoGear)setRange(button.dataset.autoRange);
+  });
+});
+
+window.addEventListener('keydown', e => {
+  if (currentExperience === 'menu' || e.repeat || e.defaultPrevented || document.getElementById('toolsPanel')?.classList.contains('is-open')) return;
+  if (e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+
+  const bindings = getKeyboardBindings();
+  const action = name => bindings[name] === e.code;
+  const press = id => document.getElementById(id)?.click();
+  const prevent = () => { if (e.cancelable) e.preventDefault(); };
+
+  if (action('resetCar')) { prevent(); resetCar(); return; }
+  if (action('cameraChase')) { prevent(); setChase(!chaseCam); return; }
+
+  if (action('toggleAutoGear')) {
+    prevent();
+    autoGear = !autoGear;
+    if (autoGear) setRange(gear < 0 ? 'R' : 'D');
+    syncAutoGearButton();
+    return;
+  }
+  const autoRangeAction = action('autoDrive') ? 'D'
+    : action('autoNeutral') ? 'N'
+    : action('autoReverse') ? 'R' : null;
+  if (autoRangeAction) {
+    prevent();
+    // Range shortcuts are also a quick way to enter automatic mode.
+    if (!autoGear) { autoGear = true; syncAutoGearButton(); }
+    setRange(autoRangeAction);
+    return;
+  }
+
+  if (action('toggleTiltSteering')) { prevent(); press('tiltSteering'); return; }
+  if (action('cameraTopView')) { prevent(); press('topView'); return; }
+  if (action('cameraAutoRotate')) { prevent(); press('autoRotate'); return; }
+  if (action('cameraReset')) { prevent(); press('resetView'); return; }
+  if (action('cameraRotateLeft')) { prevent(); press('rotateLeft'); return; }
+  if (action('cameraRotateRight')) { prevent(); press('rotateRight'); return; }
+  if (action('cameraZoomIn')) { prevent(); press('zoomIn'); return; }
+  if (action('cameraZoomOut')) { prevent(); press('zoomOut'); return; }
+  if (action('saveCockpitView')) { prevent(); press('saveCockpitView'); return; }
+  if (action('resetCockpitView')) { prevent(); press('resetCockpitView'); return; }
+  if (action('fullscreen')) { prevent(); press('fullscreen'); return; }
+  if (action('toggleMultiplayerPanel') && currentExperience === 'multiplayer') {
+    prevent();
+    multiplayerToggle?.click();
+    return;
+  }
+});
+
+async function start(){
+
+try{
+
+setupRenderer();
+
+resize();
+
+window.addEventListener('resize',resize);
+
+requestAnimationFrame(animate);
+
+loadSub.textContent='Assembling road, safety barriers and circuit scenery...';
+circuitMap=await loadCircuitMap(scene,THREE);
+originalCircuitMap=circuitMap;
+publishActiveRoadAlignment(circuitMap);
+
+await loadCarModel('laferrari');
+
+syncRemoteProfiles(mpClient?.getProfiles?.()||{
+}
+,mpClient?.userId);
+
+renderMultiplayerStats();
+
+}
+catch(error){
+
+console.error(error);
+
+setFailure('The 3D viewer could not start. Check your browser supports WebGL and that the Three.js library can load from the internet.');
+
+}
+
+}
+
+try{
+
+start();
+
+}
+catch(error){
+
+console.error(error);
+
+setFailure('The 3D viewer could not start.');
+
+}
+
+window.addEventListener('beforeunload',()=>{
+
+try{
+if(mpClient?.room)mpClient.disconnect();
+}
+catch(_){
+}
+
+if(environmentTarget)environmentTarget.dispose();
+
+if(renderer)renderer.dispose();
+
+}
+);
+
+}
+)();
