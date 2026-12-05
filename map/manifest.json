@@ -1,0 +1,54 @@
+{
+  "name": "simulator-map-system",
+  "schemaVersion": 1,
+  "coordinateSystem": {
+    "horizontalPlane": "XZ",
+    "up": "+Y",
+    "moduleForward": "+Z",
+    "units": "metres"
+  },
+  "directories": {
+    "core": "Shared geometry, alignment and collision contracts",
+    "generation": "Seeded modular circuit planning and assembly",
+    "rendering": "Original world, modular track geometry and car-free viewer",
+    "navigation": "Nearby minimap, full-lap map and route projection",
+    "assets/club-circuit": "Source assets used by the fixed original circuit",
+    "assets/track-components": "Extracted assets used by reusable modules",
+    "styles": "Map-specific viewer styles"
+  },
+  "entryPoints": {
+    "originalWorld": "rendering/circuit-map.js#loadCircuitMap",
+    "randomWorld": "generation/random-track-generator.js#createRandomCircuitMap",
+    "trackComponents": "rendering/track-components.js#createTrackComponent",
+    "componentViewer": "rendering/track-components-viewer.js#initTrackComponentsViewer",
+    "minimap": "navigation/minimap.js#initTrackMap"
+  },
+  "sharedContracts": {
+    "geometry": "core/track-component-geometry.js",
+    "collisions": "core/track-component-collision.js",
+    "navigationSource": "roadAlignment",
+    "mapGeneratedEvent": "simulator:map-generated",
+    "playerPositionEvent": "simulator:player-position",
+    "remotePositionsEvent": "simulator:remote-positions"
+  },
+  "multiplayerWorldSync": {
+    "implementation": "../js/engine/multiplayer.js",
+    "protocolVersion": 1,
+    "hostAuthoritative": true,
+    "mapChoices": [
+      "original",
+      "random"
+    ],
+    "randomLengthKmRange": [
+      1,
+      20
+    ],
+    "randomCircuitSync": [
+      "seed",
+      "targetLength",
+      "roadCrossSection",
+      "moduleRecipeFingerprint"
+    ],
+    "clientReadyGate": "Car snapshots are sent and accepted only after local world preparation completes."
+  }
+}
