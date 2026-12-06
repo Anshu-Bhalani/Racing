@@ -116,14 +116,55 @@ export const appMarkup = `
             <select id="randomTrackLength" class="input" aria-label="Generated circuit length in kilometres">
               ${Array.from({ length: 20 }, (_, index) => `<option value="${index + 1}"${index === 4 ? ' selected' : ''}>${index + 1} km</option>`).join('')}
             </select>
-            <button id="generateRandomWorld" class="btn btn-primary btn-block" type="button">Generate &amp; drive ${ICON.arrow}</button>
+            <div class="solo-race-setup">
+              <label for="soloRaceMode">Single-player mode</label>
+              <select id="soloRaceMode" class="input" aria-label="Single-player racing mode">
+                <option value="free-drive">Free Drive</option>
+                <option value="practice">Practice</option>
+                <option value="time-trial">Time Trial</option>
+                <option value="circuit-race">Circuit Race</option>
+                <option value="hot-lap-challenge">Hot Lap Challenge</option>
+              </select>
+              <div class="solo-race-setup-row">
+                <label for="soloRaceLaps">Race laps</label>
+                <select id="soloRaceLaps" class="input" aria-label="Number of single-player race laps" disabled>
+                  ${Array.from({ length: 20 }, (_, index) => `<option value="${index + 1}"${index === 2 ? ' selected' : ''}>${index + 1}</option>`).join('')}
+                </select>
+              </div>
+              <div class="solo-race-setup-row solo-ai-setup-row">
+                <label for="soloAiCount">AI opponents</label>
+                <select id="soloAiCount" class="input" aria-label="Number of single-player AI opponents">
+                  <option value="0">None</option>
+                  <option value="1">1 opponent</option>
+                  <option value="2">2 opponents</option>
+                  <option value="3" selected>3 opponents</option>
+                  <option value="4">4 opponents</option>
+                  <option value="5">5 opponents</option>
+                  <option value="6">6 opponents</option>
+                </select>
+              </div>
+              <div class="solo-race-setup-row solo-ai-setup-row">
+                <label for="soloAiDifficulty">AI difficulty</label>
+                <select id="soloAiDifficulty" class="input" aria-label="AI opponent difficulty">
+                  <option value="easy">Easy</option>
+                  <option value="normal" selected>Normal</option>
+                  <option value="hard">Hard</option>
+                  <option value="professional">Professional</option>
+                </select>
+              </div>
+              <label for="soloTrackSeed">Circuit seed <small>Optional · reuse the same layout</small></label>
+              <input id="soloTrackSeed" class="input" type="number" min="1" max="4294967295" step="1" inputmode="numeric" placeholder="Random circuit seed or reuse the displayed seed">
+              <label class="solo-ghost-choice" for="soloGhostEnabled"><input id="soloGhostEnabled" type="checkbox" checked><span><b>Ghost replay</b><small>Show your best valid lap for this car and circuit</small></span></label>
+              <p class="fine" id="soloRaceSetupHint">Free Drive has no lap limit. Timed modes start from the single-player grid with a 3-second light sequence.</p>
+            </div>
+            <button id="generateRandomWorld" class="btn btn-primary btn-block" type="button">Generate circuit &amp; start ${ICON.arrow}</button>
           </div>
         </div>
         <p class="world-picker-error" id="worldPickerError" role="alert" hidden></p>
       </section>
 
       <footer class="home-foot">
-        <span><kbd>W</kbd> accelerate · <kbd>A</kbd><kbd>D</kbd> steer · <kbd>S</kbd> clutch/shift · <kbd>SPACE</kbd> brake · <kbd>0</kbd> reverse · <kbd>1</kbd>–<kbd>6</kbd> gears</span>
+        <span><kbd>W</kbd> accelerate · <kbd>A</kbd><kbd>D</kbd> steer · <kbd>SHIFT</kbd> clutch · <kbd>SPACE</kbd> brake · <kbd>R</kbd> reverse · <kbd>N</kbd> neutral · <kbd>1</kbd>–<kbd>6</kbd> gears · <kbd>S</kbd> start</span>
         <span>Touch devices get a steering wheel, tilt option, gearbox and pedals</span>
       </footer>
     </div>
@@ -182,6 +223,21 @@ export const appMarkup = `
         <div class="hud-center">
           <div class="drive-msg" id="driveMsg" role="status" aria-live="polite"></div>
         </div>
+        <section class="solo-race-hud" id="soloRaceHUD" hidden aria-label="Single-player race timing">
+          <div class="solo-race-hud-head"><span id="soloRaceModeLabel">TIME TRIAL</span><span id="soloRaceGridLabel">GRID · P1</span></div>
+          <div class="solo-race-hud-main">
+            <div><small>LAP</small><strong><span id="soloRaceLapNumber">1</span><i>/</i><span id="soloRaceLapTotal">3</span></strong></div>
+            <div><small>CURRENT</small><strong id="soloRaceCurrentTime">00:00.000</strong></div>
+            <div><small>BEST</small><strong id="soloRaceBestTime">—</strong></div>
+          </div>
+          <div class="solo-race-hud-foot"><span id="soloRacePreviousTime">PREVIOUS —</span><span id="soloRaceSectorTimes">S1 — · S2 — · S3 —</span></div>
+          <div class="solo-race-hud-bottom"><span id="soloRaceStatus">WAITING FOR LIGHTS</span><button id="soloGhostToggle" type="button" aria-pressed="true">GHOST ON</button></div>
+        </section>
+        <section id="enduranceHUD" class="endurance-hud" hidden aria-label="Endurance fuel and tyre status">
+          <div class="endurance-hud-metric"><small>FUEL</small><strong id="fuelLevelValue">—</strong><span id="fuelRangeValue">RANGE —</span></div>
+          <div class="endurance-hud-metric"><small>TYRES</small><strong id="tyreWearValue">—</strong><span id="tyreCompoundValue">MEDIUM · —°C</span></div>
+          <div class="endurance-hud-pit"><button id="pitRequestButton" type="button" aria-label="Request pit stop">PIT</button><span id="pitStatusValue">PIT READY</span></div>
+        </section>
       </div>
 
       <div id="raceStartOverlay" class="race-start-overlay" hidden aria-live="assertive" aria-label="Race start traffic lights">
@@ -205,8 +261,8 @@ export const appMarkup = `
         <div class="dock-body" id="dockBody">
 
           <div class="pod gear-pod" data-engine-running="false">
-            <div class="pod-head"><span>Transmission</span><b>6-speed</b></div>
-            <button id="startEngineDriveMode" class="btn btn-primary btn-lg engine-cta" type="button" title="Hold the clutch key while pressing E, or hold the on-screen clutch and tap to start the engine">Start engine (E)</button>
+            <div class="pod-head"><span>Transmission</span><b id="transmissionTypeLabel">6-speed H-pattern training</b></div>
+            <button id="startEngineDriveMode" class="btn btn-primary btn-lg engine-cta" type="button" title="Press S to start in neutral. If a gear is selected, hold Shift while pressing S.">Start engine (S)</button>
             <div class="gear-box" id="gearBox">
               <svg id="gearGate" viewBox="0 0 210 150" role="slider" aria-label="Gear shifter" tabindex="0">
                 <defs>
@@ -218,6 +274,15 @@ export const appMarkup = `
                 <g class="gate-labels" text-anchor="middle"><text x="30" y="16">1</text><text x="30" y="144">2</text><text x="80" y="16">3</text><text x="80" y="144">4</text><text x="130" y="16">5</text><text x="130" y="144">6</text><text class="lbl-r" x="180" y="144">R</text></g>
                 <g id="gearKnob" transform="translate(105 75)"><circle class="knob" r="13"/><text id="knobLabel" y="4.5" text-anchor="middle">N</text></g>
               </svg>
+            </div>
+            <div class="authentic-shift-controls" id="authenticShiftControls" hidden aria-label="Paddle shifters">
+              <button class="paddle-button" id="paddleDown" type="button" aria-label="Downshift" title="Downshift · Page Down">−</button>
+              <span class="paddle-caption">PADDLE SHIFT</span>
+              <button class="paddle-button" id="paddleUp" type="button" aria-label="Upshift" title="Upshift · Page Up">+</button>
+              <div class="authentic-range-controls" aria-label="Reverse and neutral controls">
+                <button id="authNeutral" class="range-paddle-button" type="button" title="Select Neutral">N</button>
+                <button id="authReverse" class="range-paddle-button" type="button" title="Select Reverse">R</button>
+              </div>
             </div>
           </div>
 
@@ -231,15 +296,15 @@ export const appMarkup = `
           <div class="pod pedals-pod">
             <div class="pod-head"><span>Pedals</span><b>Press &amp; hold</b></div>
             <div class="pedal-row">
-              <div class="pedal-column">
+              <div class="pedal-column clutch-column">
                 <button class="pedal clutch" id="clutch" type="button" aria-label="Press and hold clutch; slide finger upward to release gradually" aria-pressed="false" style="--clutch:0%"><span class="pedal-fill"></span><span class="pedal-grip"></span><span class="pedal-label">CLUTCH</span></button>
                 <div class="control-caption">CLUTCH</div>
               </div>
-              <div class="pedal-column">
+              <div class="pedal-column brake-column">
                 <button class="pedal brake" id="brake" type="button" aria-label="Hold to brake" aria-pressed="false" style="--brake:0%"><span class="pedal-fill"></span><span class="pedal-grip"></span><span class="pedal-label">BRAKE</span></button>
                 <div class="control-caption">BRAKE</div>
               </div>
-              <div class="pedal-column">
+              <div class="pedal-column accelerator-column">
                 <button class="pedal accelerator" id="accelerator" type="button" aria-label="Hold to accelerate" aria-pressed="false" style="--throttle:0%"><span class="pedal-fill"></span><span class="pedal-grip"></span><span class="pedal-label">ACCEL</span></button>
                 <div class="control-caption">ACCEL</div>
               </div>
@@ -456,6 +521,7 @@ export const appMarkup = `
         <h3>Driving</h3>
         <div class="tile-grid">
           <button id="autoGear" class="tile" type="button" title="Toggle automatic gearbox">Auto gears: OFF</button>
+          <button id="transmissionMode" class="tile" type="button" title="Switch between the default H-pattern training controls and authentic paddle shifting" aria-pressed="false">Transmission: H-pattern</button>
           <button id="rangeBtn" class="tile" type="button" title="Drive / Neutral / Reverse" style="display:none">Range: D</button>
           <button id="soundBtn" class="tile" type="button" title="Toggle car sounds (M)">Sound: tap to start</button>
           <button id="tiltSteering" class="tile" type="button" title="Use phone tilt to steer. Hold the phone straight when enabling.">Tilt steering: OFF</button>
@@ -463,11 +529,124 @@ export const appMarkup = `
         </div>
       </section>
 
+      <section class="group cockpit-feedback-group" id="cockpitFeedbackGroup" aria-label="Cockpit lighting and driver feedback">
+        <h3>Cockpit &amp; driver feedback</h3>
+        <p class="fine">Use only lighting and moving parts present in the selected vehicle model. Feedback intensity controls screen vibration; mobile haptics are separate.</p>
+        <div class="tile-grid cockpit-systems-grid">
+          <button id="headlightsToggle" class="tile" type="button" aria-pressed="false">Headlights: OFF</button>
+          <button id="wipersToggle" class="tile" type="button" aria-pressed="false">Wipers: N/A</button>
+        </div>
+        <div class="environment-settings-grid cockpit-feedback-grid">
+          <label class="environment-setting" for="feedbackIntensity">
+            <span><b>Feedback intensity</b><output id="feedbackIntensityValue" for="feedbackIntensity">70%</output></span>
+            <input id="feedbackIntensity" class="environment-range" type="range" min="0" max="100" step="5" value="70" aria-label="Driver feedback intensity">
+            <small>Screen shake and vibration strength</small>
+          </label>
+          <label class="environment-drying-setting" for="mobileHaptics">
+            <input id="mobileHaptics" type="checkbox" checked>
+            <span><b>Mobile haptic feedback</b><small>Vibration pulses on supported touch devices only</small></span>
+          </label>
+        </div>
+        <p class="fine cockpit-feedback-note" id="cockpitFeedbackStatus" role="status" aria-live="polite">Headlights OFF · Porsche wipers available when Porsche is selected · Feedback 70%</p>
+      </section>
+
+      <section class="group driver-assists-group" id="driverAssistsGroup" aria-label="Driver assistance settings">
+        <h3>Driver assistance</h3>
+        <p class="fine">Adjust how the car manages wheel lock, wheelspin and excessive yaw. These systems act through individual wheel forces.</p>
+        <div class="assist-settings-grid">
+          <label class="assist-setting" for="absLevel">
+            <span><b>ABS</b><small>Anti-lock braking</small></span>
+            <select id="absLevel" class="assist-select" aria-label="ABS level">
+              <option value="0">OFF</option><option value="1">Level 1</option><option value="2">Level 2</option><option value="3" selected>Level 3</option><option value="4">Level 4</option><option value="5">Level 5</option>
+            </select>
+          </label>
+          <label class="assist-setting" for="tcLevel">
+            <span><b>Traction control</b><small>Driven-wheel slip control</small></span>
+            <select id="tcLevel" class="assist-select" aria-label="Traction control level">
+              <option value="0">OFF</option><option value="1">Level 1</option><option value="2">Level 2</option><option value="3" selected>Level 3</option><option value="4">Level 4</option><option value="5">Level 5</option>
+            </select>
+          </label>
+          <label class="assist-setting" for="stabilityControl">
+            <span><b>Stability control</b><small>Yaw correction</small></span>
+            <select id="stabilityControl" class="assist-select" aria-label="Stability control">
+              <option value="off">OFF</option><option value="on" selected>ON</option>
+            </select>
+          </label>
+          <label class="assist-setting" for="brakeBalance">
+            <span><b>Brake balance</b><small>Front / rear pressure split</small></span>
+            <select id="brakeBalance" class="assist-select" aria-label="Brake balance">
+              <option value="vehicle" selected>Vehicle default</option>
+              <option value="56">56% front</option><option value="58">58% front</option><option value="60">60% front</option>
+              <option value="62">62% front</option><option value="64">64% front</option><option value="66">66% front</option>
+              <option value="68">68% front</option><option value="70">70% front</option><option value="72">72% front</option>
+              <option value="74">74% front</option><option value="76">76% front</option><option value="78">78% front</option><option value="80">80% front</option>
+            </select>
+          </label>
+        </div>
+        <p class="fine assist-settings-note" id="driverAssistStatus" role="status" aria-live="polite">ABS 3 · TC 3 · Stability ON · Vehicle brake balance</p>
+      </section>
+
+      <section class="group environment-settings-group" id="environmentSettingsGroup" aria-label="Weather and aerodynamics settings">
+        <h3>Environment &amp; aerodynamics</h3>
+        <p class="fine">Rain changes grip gradually. The rear-wing setting changes aerodynamic load and drag as speed increases.</p>
+        <div class="environment-settings-grid">
+          <label class="environment-setting" for="rainIntensity">
+            <span><b>Rain intensity</b><output id="rainIntensityValue" for="rainIntensity">0%</output></span>
+            <input id="rainIntensity" class="environment-range" type="range" min="0" max="100" step="5" value="0" aria-label="Rain intensity">
+            <small>0% dry · 100% heavy rain</small>
+          </label>
+          <label class="environment-setting" for="rearWingAdjustment">
+            <span><b>Rear-wing adjustment</b><output id="rearWingValue" for="rearWingAdjustment">50%</output></span>
+            <input id="rearWingAdjustment" class="environment-range" type="range" min="0" max="100" step="5" value="50" aria-label="Rear wing adjustment">
+            <small>Lower drag to greater downforce</small>
+          </label>
+          <label class="environment-drying-setting" for="weatherDrying">
+            <input id="weatherDrying" type="checkbox" checked>
+            <span><b>Allow track drying</b><small>Surface water evaporates when rain stops</small></span>
+          </label>
+        </div>
+        <p class="fine environment-settings-note" id="environmentSettingsStatus" role="status" aria-live="polite">Dry track · Rear wing 50% · Drying ON</p>
+      </section>
+
+      <section class="group endurance-settings-group" id="enduranceSettingsGroup" aria-label="Endurance racing settings">
+        <h3>Endurance racing</h3>
+        <p class="fine">Optional fuel, tyre wear and pit service simulation for solo driving. Disabled by default.</p>
+        <div class="endurance-settings-grid">
+          <label class="endurance-toggle" for="enduranceEnabled">
+            <input id="enduranceEnabled" type="checkbox">
+            <span><b>Enable endurance features</b><small>Fuel use, tyre condition and pit stops</small></span>
+          </label>
+          <label class="endurance-setting" for="enduranceTyreCompound">
+            <span><b>Starting / pit tyre compound</b></span>
+            <select id="enduranceTyreCompound" class="assist-select" aria-label="Tyre compound">
+              <option value="soft">Soft · maximum dry grip</option>
+              <option value="medium" selected>Medium · balanced</option>
+              <option value="hard">Hard · long life</option>
+              <option value="intermediate">Intermediate · damp track</option>
+              <option value="wet">Wet · heavy rain</option>
+            </select>
+          </label>
+          <label class="endurance-setting" for="enduranceStartingFuel">
+            <span><b>Starting fuel</b></span>
+            <select id="enduranceStartingFuel" class="assist-select" aria-label="Starting fuel level">
+              <option value="100" selected>100% · Full tank</option>
+              <option value="75">75%</option><option value="50">50%</option><option value="25">25%</option>
+            </select>
+          </label>
+          <div class="endurance-service-options" aria-label="Pit stop service options">
+            <label><input id="pitChangeTyres" type="checkbox" checked><span>Replace tyres</span></label>
+            <label><input id="pitRefuel" type="checkbox" checked><span>Refuel</span></label>
+            <label><input id="pitRepair" type="checkbox" checked><span>Repair damage</span></label>
+          </div>
+        </div>
+        <p class="fine endurance-settings-note" id="enduranceSettingsStatus" role="status" aria-live="polite">Endurance disabled · Normal driving unchanged</p>
+      </section>
+
       <section class="group">
         <h3>Telemetry</h3>
         <section class="telemetry settings-telemetry" aria-label="Driving telemetry">
           <div class="tm-head">
-            <button id="startEngine" class="btn btn-primary btn-sm" type="button" title="Hold the clutch key while pressing E, or hold the on-screen clutch and tap to start the engine">Start engine (E)</button>
+            <button id="startEngine" class="btn btn-primary btn-sm" type="button" title="Press S to start in neutral. If a gear is selected, hold Shift while pressing S.">Start engine (S)</button>
           </div>
           <div class="tm-grid">
             <div class="tm" data-bar="throttleValue"><span>Throttle</span><strong id="throttleValue">0%</strong><i class="tm-bar tm-throttle"><u></u></i></div>
@@ -476,7 +655,14 @@ export const appMarkup = `
             <div class="tm" data-bar="steerValue" data-bi="360"><span>Steering</span><strong id="steerValue">0°</strong><i class="tm-bar tm-steer"><u></u></i></div>
             <div class="tm"><span>Distance</span><strong id="distValue">0 m</strong></div>
             <div class="tm" data-bar="damageValue" id="tmDamage"><span>Damage</span><strong id="damageValue" data-level="good">0%</strong><i class="tm-bar tm-damage"><u></u></i></div>
+            <div class="tm" id="hybridTelemetry" hidden><span>Hybrid battery</span><strong id="hybridSocValue">82%</strong><i class="tm-bar tm-throttle"><u></u></i></div>
           </div>
+          <div id="damageWarning" class="damage-warning" hidden role="status" aria-live="polite"></div>
+          <div class="physics-testing-entry">
+            <div><b>Physics Testing</b><small>Isolated scenarios, wheel telemetry and saved comparisons</small></div>
+            <button id="openPhysicsTesting" class="btn btn-ghost btn-sm" type="button">Open testing</button>
+          </div>
+          <p class="fine" id="physicsTestingEntryStatus">Local testing only · unavailable during multiplayer sessions</p>
         </section>
       </section>
 
@@ -499,16 +685,79 @@ export const appMarkup = `
           <h3>PC Controls</h3>
           <button id="resetKeyboardBindings" class="btn btn-ghost btn-sm" type="button">Reset defaults</button>
         </div>
-        <p class="fine keybind-intro">Select any action to assign a key. Driving, gears, camera, map, display and session controls are customisable. Your layout is saved on this device. Arrow keys remain available as alternate driving controls.</p>
+        <p class="fine keybind-intro">Press Ctrl + Tab to open Settings where your browser allows page shortcuts. Select any action below to assign a key. Driving, gears, camera, map, display and session controls are customisable. Your layout is saved on this device. Arrow keys remain available as alternate driving controls.</p>
         <div id="keyboardBindingsList" class="keybind-groups"></div>
         <p id="keyboardBindingStatus" class="keybind-status" role="status" aria-live="polite">Default controls are active.</p>
-        <p class="fine">For manual gears, hold the assigned clutch key while selecting a gear. Automatic D / N / R shortcuts switch to automatic mode and select the requested range.</p>
+        <p class="fine">H-pattern training is the default PC gearbox: hold Shift and select R or gears 1–6; N selects neutral. Press S to start while in neutral. Hold Shift while starting if a gear is engaged. Press G to enable automatic mode; U / J / K then select D / N / R. Optional authentic mode uses Page Up / Page Down (or the on-screen paddles); Q switches modes. R and N remain available for Reverse and Neutral.</p>
       </section>
 
       <section class="group about">
         <h3>About this model</h3>
         <p class="fine" id="footerNote">Ferrari LaFerrari model by SC (Sketchfab). Six-speed H-pattern gearbox with reverse.</p>
         <p class="status">Preparing driving systems…</p>
+      </section>
+    </div>
+  </section>
+
+  <!-- Full-screen physics lab stays separate from the normal driving HUD. -->
+  <section class="physics-testing-overlay" id="physicsTestingOverlay" role="dialog" aria-modal="true" aria-labelledby="physicsTestingTitle" hidden>
+    <header class="physics-testing-header">
+      <div><p class="physics-testing-kicker">LOCAL DEVELOPER WORKSPACE</p><h2 id="physicsTestingTitle">Physics Testing</h2><p>Live solver telemetry and repeatable, offline vehicle tests.</p></div>
+      <button id="closePhysicsTesting" class="icon-btn" type="button" aria-label="Close physics testing">×</button>
+    </header>
+    <div class="physics-testing-content">
+      <section class="physics-test-controls" aria-label="Scenario controls">
+        <label>Scenario<select id="physicsTestScenario" class="input">
+          <option value="accel-0-100">0–100 km/h acceleration</option>
+          <option value="brake-100-0">100–0 km/h braking</option>
+          <option value="brake-200-0">200–0 km/h braking</option>
+          <option value="constant-radius">Constant-radius cornering</option>
+          <option value="slalom">Slalom handling</option>
+          <option value="wheel-spin">Wheel-spin test</option>
+          <option value="suspension-kerb">Suspension / kerb test</option>
+          <option value="dry-wet">Dry versus wet surface</option>
+        </select></label>
+        <label>Vehicle<select id="physicsTestVehicle" class="input"><option value="laferrari">Ferrari LaFerrari</option><option value="porsche992">Porsche 911 GT3 R</option></select></label>
+        <button id="runPhysicsTest" class="btn btn-primary" type="button">Run scenario</button>
+        <button id="comparePhysicsCars" class="btn btn-ghost" type="button">Compare both cars</button>
+        <button id="compareDryWet" class="btn btn-ghost" type="button">Compare dry / wet</button>
+      </section>
+      <p class="fine physics-test-method-note">Scenario runs use isolated copies of the production physics solver. The active car uses its loaded wheel-rig geometry when available; the comparison car uses its own configured geometry. Testing is disabled in multiplayer.</p>
+      <p id="physicsTestStatus" class="physics-test-status" role="status" aria-live="polite">Waiting for a local test run. Live telemetry appears while a vehicle is loaded in solo driving.</p>
+
+      <section class="physics-test-section">
+        <div class="physics-test-section-head"><div><h3>Live physics telemetry</h3><small>Values are sampled from the active 120 Hz vehicle solver.</small></div><span id="physicsLiveModel" class="physics-live-chip">No live vehicle</span></div>
+        <div class="physics-live-grid">
+          <div><span>Vehicle speed</span><b id="ptSpeed">—</b></div>
+          <div><span>Engine RPM</span><b id="ptRpm">—</b></div>
+          <div><span>Gear</span><b id="ptGear">—</b></div>
+          <div><span>Engine torque</span><b id="ptTorque">—</b></div>
+          <div><span>Throttle</span><b id="ptThrottle">—</b></div>
+          <div><span>Brake pressure</span><b id="ptBrakePressure">—</b></div>
+          <div><span>Clutch position</span><b id="ptClutch">—</b></div>
+          <div><span>Steering angle</span><b id="ptSteering">—</b></div>
+          <div><span>Longitudinal G</span><b id="ptLongG">—</b></div>
+          <div><span>Lateral G</span><b id="ptLatG">—</b></div>
+          <div><span>Aero downforce</span><b id="ptDownforce">—</b></div>
+          <div><span>Vehicle damage</span><b id="ptDamage">—</b></div>
+          <div id="ptBatteryCard" hidden><span>Hybrid battery</span><b id="ptBattery">—</b></div>
+        </div>
+        <div class="physics-wheel-table-wrap">
+          <table class="physics-wheel-table"><thead><tr><th>Wheel</th><th>Speed</th><th>Slip ratio</th><th>Slip angle</th><th>Tyre Fx / Fy</th><th>Tyre °C</th><th>Brake °C</th><th>Susp. mm</th></tr></thead><tbody id="physicsWheelRows"><tr><td colspan="8">No telemetry samples yet</td></tr></tbody></table>
+        </div>
+      </section>
+
+      <section class="physics-test-section">
+        <div class="physics-test-section-head"><div><h3>Scenario results</h3><small>Each run uses a fresh isolated state and the same engine and vehicle dynamics modules as gameplay.</small></div><button id="savePhysicsResults" class="btn btn-ghost btn-sm" type="button">Save results locally</button></div>
+        <div class="physics-results-wrap"><table class="physics-results-table"><thead><tr><th>Scenario</th><th>Vehicle / surface</th><th>0–100</th><th>Stop distance</th><th>Max speed</th><th>Max lateral G</th><th>Max longitudinal G</th><th>Max slip ratio</th><th>Max slip angle</th><th>Suspension travel</th><th>Duration</th></tr></thead><tbody id="physicsTestResultRows"><tr><td colspan="11">No test results yet</td></tr></tbody></table></div>
+        <div class="physics-history-head"><b>Saved local runs</b><button id="clearPhysicsResults" class="btn btn-ghost btn-sm" type="button">Clear history</button></div>
+        <div id="physicsTestHistory" class="physics-test-history">No saved runs.</div>
+      </section>
+
+      <section class="physics-test-section physics-developer-section" id="physicsDeveloperSection" hidden>
+        <div class="physics-test-section-head"><div><h3>Developer diagnostics</h3><small>Enable with the URL flag <code>?physicsDev=1</code>.</small></div><span id="physicsDiagnosticStatus" class="physics-live-chip">Waiting</span></div>
+        <div class="physics-diagnostic-grid"><div><span>Invalid values</span><b id="ptDiagInvalid">0</b></div><div><span>Unstable warnings</span><b id="ptDiagWarnings">0</b></div><div><span>120 Hz overruns</span><b id="ptDiagOverruns">0</b></div><div><span>Max step cost</span><b id="ptDiagCost">0.00 ms</b></div></div>
+        <pre id="physicsDiagnosticDetails" class="physics-diagnostic-details">No diagnostic frames.</pre>
       </section>
     </div>
   </section>

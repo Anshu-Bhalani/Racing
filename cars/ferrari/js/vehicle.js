@@ -148,7 +148,7 @@ _brakeRotorPivot`;
   }
   root.updateMatrixWorld(true);
   const rotorCount = wheelRig.filter((wheel) => wheel.brakeRotor).length;
-  status.textContent = wheelRig.length === 4 && rotorCount === 4 ? "4/4 wheels + rotors + calipers · 6-speed gearbox ready" : `${wheelRig.length}
+  status.textContent = wheelRig.length === 4 && rotorCount === 4 ? "4/4 wheels + rotors + calipers · 6-speed H-pattern / 7-speed DCT option" : `${wheelRig.length}
 /4 wheels · ${rotorCount}
 /4 brake rotors connected`;
   console.info("LaFerrari wheel assemblies connected:", wheelRig.map((wheel) => wheel.name));

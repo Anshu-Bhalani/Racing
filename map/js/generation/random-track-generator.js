@@ -1,5 +1,6 @@
 import { createTrackComponent, attachTrackComponentAfter } from '../rendering/track-components.js';
 import { registerTrackComponentCollision } from '../core/track-component-collision.js';
+import { createTrackSurfaceMetadata } from '../core/track-surface-metadata.js';
 import { createRandomTrackPlan, hashRandomTrackPlan } from './random-track-layout.js';
 import {
   frameAtDistance,
@@ -78,6 +79,9 @@ function addGround(THREE, root, points) {
   geometry.rotateX(-Math.PI / 2);
   const ground = new THREE.Mesh(geometry, material);
   ground.name = 'random-circuit-grass-ground';
+  // Grass is a low-grip off-road surface, but only this explicitly tagged
+  // ground mesh participates in wheel-surface sampling.
+  ground.userData.physicsSurface = createTrackSurfaceMetadata('grass');
   ground.position.set((minX + maxX) * 0.5, -0.12, (minZ + maxZ) * 0.5);
   ground.receiveShadow = true;
   ground.frustumCulled = false;
@@ -147,11 +151,22 @@ function makeCorridorConstraint(points) {
     if (!nearest || Math.abs(nearest.offset) <= maxCenterOffset) {
       return { blocked: false, x, z };
     }
-    const clamped = Math.sign(nearest.offset || 1) * maxCenterOffset;
+    const offsetSign = Math.sign(nearest.offset || 1);
+    const clamped = offsetSign * maxCenterOffset;
+    // Point back toward the allowed corridor. This normal lets the vehicle
+    // collision solver calculate a real contact impulse instead of applying a
+    // fixed speed multiplier. It does not affect generated layout data/hash.
+    const normalX = -nearest.segment.rightX * offsetSign;
+    const normalZ = -nearest.segment.rightZ * offsetSign;
+    const correctedX = nearest.nearestX + nearest.segment.rightX * clamped;
+    const correctedZ = nearest.nearestZ + nearest.segment.rightZ * clamped;
     return {
       blocked: true,
-      x: nearest.nearestX + nearest.segment.rightX * clamped,
-      z: nearest.nearestZ + nearest.segment.rightZ * clamped,
+      x: correctedX,
+      z: correctedZ,
+      normal: { x: normalX, z: normalZ },
+      penetrationM: Math.hypot(x - correctedX, z - correctedZ),
+      contact: { kind: 'generated-track-corridor', side: offsetSign < 0 ? 'left' : 'right' }
     };
   };
 }
@@ -171,6 +186,9 @@ export async function createRandomCircuitMap(scene, THREE, lengthKm, { onProgres
   mapRoot.userData.circuitSeed = plan.seed;
   mapRoot.userData.circuitLengthKm = Number(lengthKm);
   mapRoot.userData.layoutHash = layoutHash;
+  // Surface catalog is runtime physics metadata only. It is deliberately
+  // excluded from the seeded module recipe and multiplayer layout hash.
+  mapRoot.userData.physicsSurfaceCatalog = ['dry-asphalt', 'gravel', 'grass', 'wet-asphalt', 'kerb', 'puddle'];
   mapRoot.visible = false;
   const components = [];
   let collisionUnregister = null;
@@ -295,9 +313,14 @@ export async function createRandomCircuitMap(scene, THREE, lengthKm, { onProgres
       corners,
       spawn: { x: spawn.x, z: spawn.z, heading: spawnHeading },
       start: { x: startPoint.x, z: startPoint.z, tx: 0, tz: 1 },
+      // Runtime-only race metadata: the legacy `start` remains the route seam
+      // for multiplayer progress, while solo lap timing uses the painted stripe.
+      startLineDistance: Number(startFinishComponent?.root.userData.startFinish?.startLineDistance) || 0,
       generated: true,
       seed: plan.seed,
       layoutHash,
+      physicsSurfaceCatalog: [...mapRoot.userData.physicsSurfaceCatalog],
+      weatherSeed: plan.seed,
       moduleCount: components.length,
       collisionShapeCount: worldColliders.length,
       setTrafficLightState(state) {

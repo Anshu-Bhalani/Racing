@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { loadTrafficSignalAsset } from './track-assets.js';
 import { registerTrackComponentCollision } from '../core/track-component-collision.js';
+import { createTrackSurfaceMetadata } from '../core/track-surface-metadata.js';
 import {
   TRACK_COMPONENT_PRESETS,
   TRAFFIC_LIGHT_TEST_ROWS,
@@ -298,11 +299,12 @@ function buildRibbonGeometry(path, fromOffset, toOffset, y, tile, uvMode = 'late
   return geometry;
 }
 
-function addRibbon(root, generated, path, name, from, to, y, material, tile, uvMode = 'lateral') {
+function addRibbon(root, generated, path, name, from, to, y, material, tile, uvMode = 'lateral', surfaceType = null) {
   const geometry = buildRibbonGeometry(path, from, to, y, tile, uvMode);
   generated.push(geometry);
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = name;
+  if (surfaceType) mesh.userData.physicsSurface = createTrackSurfaceMetadata(surfaceType);
   mesh.receiveShadow = true;
   mesh.castShadow = false;
   root.add(mesh);
@@ -321,6 +323,8 @@ function addTrackSurfaces(root, generated, path) {
     0.012,
     assetsCache.roadMaterial,
     8,
+    'lateral',
+    'dry-asphalt',
   );
 
   // Exactly two gravel run-off strips meet the asphalt edge and keep the same
@@ -340,6 +344,7 @@ function addTrackSurfaces(root, generated, path) {
       assetsCache.gravelMaterial,
       3.5,
       'runoff',
+      'gravel',
     );
   }
 }
@@ -437,6 +442,9 @@ function addZebraCrossings(root, generated, path, layout, material) {
     generated.push(geometry);
     const crossing = new THREE.Mesh(geometry, material);
     crossing.name = `${name}-finish-zebra-crossing`;
+    // Painted start/finish stripes remain asphalt for tyre grip; visual
+    // material identity is never used to infer a physical surface.
+    crossing.userData.physicsSurface = createTrackSurfaceMetadata('dry-asphalt', { source: 'painted-asphalt-marking' });
     crossing.renderOrder = 4;
     crossing.receiveShadow = false;
     crossing.castShadow = false;
@@ -924,6 +932,7 @@ export async function createTrackComponent(spec, options = {}) {
   root.userData.trackComponent = metadata;
   root.userData.roadAlignment = roadAlignment;
   root.userData.componentElements = ['asphalt-road', 'gravel-runoff', 'modern-concert-barricade'];
+  root.userData.physicsSurfaceCatalog = ['dry-asphalt', 'gravel', 'kerb', 'puddle'];
   const generatedGeometries = [];
   const alignmentHelper = addHiddenRoadAlignment(root, roadAlignment, generatedGeometries);
   const collisionShapes = [];

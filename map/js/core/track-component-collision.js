@@ -253,7 +253,7 @@ export function resolveVehicleAgainstTrackColliders({
     throw new TypeError('A finite vehicle position is required for track-component collision checks.');
   }
   if (!Array.isArray(colliders) || colliders.length === 0) {
-    return { blocked: false, x: position.x, z: position.z, collider: null, normal: null };
+    return { blocked: false, x: position.x, z: position.z, collider: null, normal: null, contact: null };
   }
 
   const vehicle = { halfWidth, halfLength, bottom, height };
@@ -270,7 +270,7 @@ export function resolveVehicleAgainstTrackColliders({
   // the more exact oriented-box SAT tests.
   const nearbyColliders = selectNearbyColliders(start, end, vehicle, colliders);
   if (!nearbyColliders.length) {
-    return { blocked: false, x: end.x, z: end.z, collider: null, normal: null };
+    return { blocked: false, x: end.x, z: end.z, collider: null, normal: null, contact: null };
   }
   const startOverlap = collisionAt(start, heading, vehicle, nearbyColliders);
 
@@ -284,6 +284,13 @@ export function resolveVehicleAgainstTrackColliders({
       z: start.z + startOverlap.normal.z * push,
       collider: startOverlap.collider,
       normal: startOverlap.normal,
+      contact: {
+        colliderId: String(startOverlap.collider.id || startOverlap.collider.name || startOverlap.collider.kind || 'track-component'),
+        colliderKind: String(startOverlap.collider.kind || 'track-component'),
+        impactPosition: { x: start.x, z: start.z },
+        penetrationM: startOverlap.penetration,
+        swept: false
+      }
     };
   }
 
@@ -306,7 +313,7 @@ export function resolveVehicleAgainstTrackColliders({
   }
 
   if (!firstHit) {
-    return { blocked: false, x: end.x, z: end.z, collider: null, normal: null };
+    return { blocked: false, x: end.x, z: end.z, collider: null, normal: null, contact: null };
   }
 
   // Binary-refine the first contact so the vehicle stops just before the
@@ -328,6 +335,13 @@ export function resolveVehicleAgainstTrackColliders({
     z: start.z + dz * safeT,
     collider: firstHit.collider,
     normal: firstHit.normal,
+    contact: {
+      colliderId: String(firstHit.collider.id || firstHit.collider.name || firstHit.collider.kind || 'track-component'),
+      colliderKind: String(firstHit.collider.kind || 'track-component'),
+      impactPosition: { x: start.x + dx * hitT, z: start.z + dz * hitT },
+      penetrationM: firstHit.penetration,
+      swept: true
+    }
   };
 }
 

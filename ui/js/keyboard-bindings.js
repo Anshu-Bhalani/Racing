@@ -2,16 +2,16 @@
  * User-customisable PC keyboard layout.
  * Values are KeyboardEvent.code strings so bindings are layout-independent.
  */
-export const KEYBOARD_BINDINGS_STORAGE_KEY = 'ferrari-porsche.keyboard-bindings.v1';
+export const KEYBOARD_BINDINGS_STORAGE_KEY = 'ferrari-porsche.keyboard-bindings.v2';
 
 export const DEFAULT_KEYBOARD_BINDINGS = Object.freeze({
   // Driving and manual transmission
   accelerate: 'KeyW',
   steerLeft: 'KeyA',
   steerRight: 'KeyD',
-  clutch: 'KeyS',
+  clutch: 'ShiftLeft',
   brake: 'Space',
-  reverse: 'Digit0',
+  reverse: 'KeyR',
   gear1: 'Digit1',
   gear2: 'Digit2',
   gear3: 'Digit3',
@@ -21,8 +21,11 @@ export const DEFAULT_KEYBOARD_BINDINGS = Object.freeze({
   neutral: 'KeyN',
 
   // Engine and transmission modes
-  startEngine: 'KeyE',
+  startEngine: 'KeyS',
   toggleAutoGear: 'KeyG',
+  toggleTransmissionMode: 'KeyQ',
+  paddleUp: 'PageUp',
+  paddleDown: 'PageDown',
   autoDrive: 'KeyU',
   autoNeutral: 'KeyJ',
   autoReverse: 'KeyK',
@@ -83,9 +86,12 @@ export const KEYBOARD_BINDING_GROUPS = Object.freeze([
     ]
   },
   {
-    title: 'Automatic transmission',
+    title: 'Automatic & authentic transmission',
     actions: [
       ['toggleAutoGear', 'Toggle automatic gearbox'],
+      ['toggleTransmissionMode', 'Toggle H-pattern / authentic paddles'],
+      ['paddleUp', 'Authentic transmission upshift'],
+      ['paddleDown', 'Authentic transmission downshift'],
       ['autoDrive', 'Select Drive (D)'],
       ['autoNeutral', 'Select Neutral (N)'],
       ['autoReverse', 'Select Reverse (R)']
@@ -224,6 +230,7 @@ export function getBoundKeyCode(action, bindings) {
 export function formatKeyboardCode(code) {
   if (!code) return '—';
   if (code === 'Space') return 'SPACE';
+  if (code === 'ShiftLeft' || code === 'ShiftRight') return 'SHIFT';
   if (code.startsWith('Key')) return code.slice(3);
   if (code.startsWith('Digit')) return code.slice(5);
   if (code.startsWith('Numpad')) return `NUM ${code.slice(6)}`;
