@@ -67,14 +67,14 @@ function normalizeSnapshot(raw) {
     x: clamp(x, -1e5, 1e5),
     z: clamp(z, -1e5, 1e5),
     heading: clamp(heading, -Math.PI * 100, Math.PI * 100),
-    speed: clamp(speed, -20, 90),
+    speed: clamp(speed, -20, 120),
     yawRate: finite(yawRate) ? clamp(yawRate, -4, 4) : 0,
     steering: finite(steering) ? clamp(steering, -360, 360) : 0,
     wheelSpin: finite(wheelSpin) ? wheelSpin : 0,
     wheelSpinRate: finite(wheelSpinRate) ? clamp(wheelSpinRate, -120, 120) : 0,
     pitch: finite(pitch) ? clamp(pitch, -0.15, 0.15) : 0,
     roll: finite(roll) ? clamp(roll, -0.15, 0.15) : 0,
-    gear: finite(gearValue) ? clamp(Math.round(gearValue), -1, 6) : 0,
+    gear: finite(gearValue) ? clamp(Math.round(gearValue), -1, 7) : 0,
     throttle: finite(throttle) ? clamp(throttle, 0, 100) : 0,
     brake: finite(brake) ? clamp(brake, 0, 100) : 0,
     rpm: finite(rpm) ? clamp(rpm, 0, 1e4) : 0,
@@ -149,6 +149,18 @@ class MultiplayerClient {
     this.peerClockSamples = /* @__PURE__ */ new Map();
     this.peerUsers = /* @__PURE__ */ new Map();
     this.departedUsers = /* @__PURE__ */ new Set();
+    this.hostDisconnected = false;
+    this.joinRejected = false;
+    this.gameStartMessageId = "";
+    this.gameStartAcks = /* @__PURE__ */ new Set();
+    this.gameStartExpectedUsers = /* @__PURE__ */ new Set();
+    this.gameStartRetryTimer = null;
+    this.gameStartRetryDeadline = 0;
+    this.countdownMessageId = "";
+    this.countdownAcks = /* @__PURE__ */ new Set();
+    this.countdownExpectedUsers = /* @__PURE__ */ new Set();
+    this.countdownRetryTimer = null;
+    this.countdownRetryDeadline = 0;
     this.pendingPings = /* @__PURE__ */ new Map();
     this.localSeq = 0;
     this.lastSnapshotSend = 0;
@@ -189,6 +201,15 @@ class MultiplayerClient {
     this.peerClockSamples.clear();
     this.peerUsers.clear();
     this.departedUsers.clear();
+    this.hostDisconnected = false;
+    this.joinRejected = false;
+    this.clearControlRetryTimers();
+    this.gameStartMessageId = "";
+    this.gameStartAcks.clear();
+    this.gameStartExpectedUsers.clear();
+    this.countdownMessageId = "";
+    this.countdownAcks.clear();
+    this.countdownExpectedUsers.clear();
     this.spawnSlot = -1;
     this.spawnSlotPending = null;
     this.worldConfig = this.isHost ? normalizeWorldConfig({ ...worldConfig, laps: lapCount }) : null;
@@ -262,30 +283,61 @@ class MultiplayerClient {
         return;
       }
       if (message.kind === "game-start" && !this.isHost && context.userId === this.hostUserId) {
-        if (this.gameStarted) return;
-        this.gameStarted = true;
-        const startAt = Number(message.startAt);
-        this.callbacks.onGameStart?.({ startAt: Number.isFinite(startAt) ? startAt : Date.now() });
-        this.emitStatus("The host started the game. Prepare your car on the starting grid.");
+        const messageId = String(message.id || "");
+        if (!this.gameStarted) {
+          this.gameStarted = true;
+          this.gameStartMessageId = messageId;
+          const startAt = Number(message.startAt);
+          this.callbacks.onGameStart?.({ startAt: Number.isFinite(startAt) ? startAt : Date.now() });
+          this.emitStatus("The host started the game. Prepare your car on the starting grid.");
+        }
+        // Always acknowledge duplicate packets too. This makes a lost first
+        // acknowledgement recoverable without entering the grid twice.
+        if (messageId) this.controlAction?.send({ kind: "game-start-ack", id: messageId }, { target: context.peerId }).catch(() => {});
+        return;
+      }
+      if (message.kind === "game-start-ack" && this.isHost && String(message.id || "") === this.gameStartMessageId) {
+        if (context.userId) this.gameStartAcks.add(context.userId);
+        this.checkControlDelivery("game-start");
         return;
       }
       if (message.kind === "game-in-progress" && !this.isHost && context.userId === this.hostUserId) {
-        this.emitStatus("This game has already started. Join the next room instead.");
-        this.callbacks.onGameAlreadyStarted?.();
+        this.rejectLateJoin("This game has already started. Leave this room and join the next race.");
         return;
       }
       if (message.kind === "race-countdown" && !this.isHost && context.userId === this.hostUserId) {
         const laps = Number(message.laps);
-        if (!Number.isInteger(laps) || laps < 1 || laps > 20 || this.sessionStarted) return;
-        this.sessionStarted = true;
-        this.raceCountdownSent = true;
-        const startAt = Number(message.startAt);
-        this.callbacks.onCountdown?.({ laps, durationMs: 3000, startAt: Number.isFinite(startAt) ? startAt : Date.now() });
-        this.emitStatus(`Race starting · ${laps} lap${laps === 1 ? "" : "s"}. Get ready.`);
+        const messageId = String(message.id || "");
+        if (!Number.isInteger(laps) || laps < 1 || laps > 20 || !messageId) return;
+        if (!this.sessionStarted) {
+          this.sessionStarted = true;
+          this.raceCountdownSent = true;
+          this.countdownMessageId = messageId;
+          const startAt = Number(message.startAt);
+          const participants = Array.isArray(message.participants)
+            ? message.participants.slice(0, 4).filter(item => item && typeof item.userId === "string" && item.userId.length <= 128).map(item => ({
+              userId: item.userId,
+              name: typeof item.name === "string" ? item.name.slice(0, 22) : "Driver",
+              modelId: item.modelId === "porsche992" ? "porsche992" : "laferrari",
+              color: /^#[0-9a-f]{6}$/i.test(item.color || "") ? item.color : this.colorFor(item.userId),
+              spawnSlot: Number.isInteger(item.spawnSlot) && item.spawnSlot >= 0 && item.spawnSlot <= 3 ? item.spawnSlot : -1
+            }))
+            : [];
+          this.callbacks.onCountdown?.({ laps, durationMs: 3000, startAt: Number.isFinite(startAt) ? startAt : Date.now(), participants });
+          this.emitStatus(`Race starting · ${laps} lap${laps === 1 ? "" : "s"}. Get ready.`);
+        }
+        if (messageId === this.countdownMessageId) {
+          this.controlAction?.send({ kind: "race-countdown-ack", id: messageId }, { target: context.peerId }).catch(() => {});
+        }
+        return;
+      }
+      if (message.kind === "race-countdown-ack" && this.isHost && String(message.id || "") === this.countdownMessageId) {
+        if (context.userId) this.countdownAcks.add(context.userId);
+        this.checkControlDelivery("race-countdown");
         return;
       }
       if (message.kind === "race-in-progress" && !this.isHost && context.userId === this.hostUserId) {
-        this.emitStatus("This race has already started. Create or join a new room for the next race.");
+        this.rejectLateJoin("This race is already in progress. Leave this room and join the next race.");
       }
     }));
     this._unsubs.push(this.worldAction.onMessage((message, context) => {
@@ -403,6 +455,10 @@ class MultiplayerClient {
     this._unsubs.push(this.room.onPeerJoin(({ peerId, userId } = {}) => {
       if (peerId && userId) this.peerUsers.set(peerId, userId);
       this.emitStats();
+      // Re-check the race gate once the peer-to-user mapping is known. This
+      // closes the small ordering window where all Ready profiles replicate
+      // before the final onPeerJoin callback populates peerUsers.
+      this.tryAutoStartRace();
       if (this.isHost && peerId) {
         this.sendWorldConfig(peerId);
         if (this.gameStarted) {
@@ -428,6 +484,15 @@ class MultiplayerClient {
     }, { replay: true }));
     this._unsubs.push(this.room.onUserLeave(({ userId }) => {
       if (userId && userId !== this.userId) this.departedUsers.add(userId);
+      const hostLeft = Boolean(userId && userId === this.hostUserId && !this.isHost);
+      if (hostLeft) {
+        this.hostDisconnected = true;
+        const raceAlreadyReleased = this.sessionStarted;
+        this.callbacks.onHostLeft?.({ raceInProgress: raceAlreadyReleased, userId });
+        this.emitStatus(raceAlreadyReleased
+          ? "The host disconnected after the race countdown. The remaining drivers can continue; the host will be classified as DNF unless their finish was already recorded."
+          : "The host disconnected before the race started. This room can no longer launch the race; leave the room and create or join another one.");
+      }
       if (this.isHost && userId && userId !== this.userId) this.spawnSlots.delete(userId);
       for (const [peerId, queue] of this.snapshotQueues) {
         if (queue.userId === userId) {
@@ -444,6 +509,8 @@ class MultiplayerClient {
       }
       this.emitProfiles();
       this.emitStats();
+      this.checkControlDelivery("game-start");
+      this.checkControlDelivery("race-countdown");
       this.tryAutoStartRace();
     }));
     this._unsubs.push(this.room.onError((error) => {
@@ -493,11 +560,17 @@ class MultiplayerClient {
     this.worldReady = Boolean(ready);
   }
   canStartGame() {
-    if (!this.isHost || !this.room || this.gameStarted) return false;
+    if (!this.isHost || !this.room || this.gameStarted || this.hostDisconnected) return false;
     const stats = this.getStats();
-    // Do not release the lobby until every connected player has finished
-    // loading the shared track and has received a unique spawn assignment.
-    return stats.playerCount >= 2 && this.spawnSlots.size >= stats.playerCount;
+    const activeUsers = new Set([this.userId, ...this.getConnectedUserIds()].filter(Boolean));
+    const activeSlots = [...activeUsers].map(userId => this.spawnSlots.get(userId));
+    // Each connected user must have a confirmed, unique grid slot. Merely
+    // counting map entries can admit a stale departed player or a duplicate.
+    return stats.playerCount >= 2
+      && activeUsers.size === stats.playerCount
+      && activeSlots.length === stats.playerCount
+      && activeSlots.every(slot => Number.isInteger(slot) && slot >= 0 && slot <= 3)
+      && new Set(activeSlots).size === stats.playerCount;
   }
   startGame() {
     if (!this.isHost || !this.room || !this.controlAction || this.gameStarted) return false;
@@ -506,21 +579,24 @@ class MultiplayerClient {
       this.emitStatus("At least two drivers must be connected before the host can start the game.");
       return false;
     }
-    if (this.spawnSlots.size < stats.playerCount) {
-      this.emitStatus("Wait until every connected driver has loaded the track and received a starting position.");
+    if (!this.canStartGame()) {
+      this.emitStatus("Wait until every connected driver has loaded the track and received a unique starting position.");
       return false;
     }
     this.gameStarted = true;
     const startAt = Date.now() + 250;
-    this.controlAction.send({ kind: "game-start", startAt }).catch((error) => {
-      this.emitStatus(`Could not notify every driver that the game started: ${error?.message || "connection interrupted"}`);
-    });
+    this.gameStartMessageId = `${this.userId}:${Date.now()}:grid`;
+    this.gameStartAcks = new Set([this.userId]);
+    this.gameStartExpectedUsers = this.getConnectedUserIds();
+    this.gameStartRetryDeadline = Date.now() + 12000;
+    const message = { kind: "game-start", id: this.gameStartMessageId, startAt };
+    this.sendControlWithRetry("game-start", message);
     this.callbacks.onGameStart?.({ startAt });
-    this.emitStatus("Host started the game. Prepare your car on the starting grid.");
+    this.emitStatus("Host started the game. Preparing the starting grid on all connected devices.");
     return true;
   }
   setReady(ready = true) {
-    if (!this.room || !this.gameStarted || this.sessionStarted || !this.profileState) return false;
+    if (!this.room || !this.gameStarted || this.hostDisconnected || this.sessionStarted || !this.profileState) return false;
     this.localReady = Boolean(ready);
     const current = this.profileState.get() || {};
     this.profileState.set({ ...current, ready: this.localReady });
@@ -563,27 +639,145 @@ class MultiplayerClient {
     return timestamp - offset;
   }
   tryAutoStartRace() {
-    if (!this.isHost || !this.room || !this.gameStarted || this.sessionStarted || this.raceCountdownSent) return false;
+    if (!this.isHost || !this.room || this.hostDisconnected || !this.gameStarted || this.sessionStarted || this.raceCountdownSent) return false;
     const stats = this.getStats();
     const profiles = this.getProfiles();
-    // A multiplayer grid needs at least two connected drivers. Count ready
-    // profiles rather than relying on profile object ordering, which can differ
-    // as Trystero replicates user state across peers.
-    const profileValues = Object.values(profiles);
-    const readyProfiles = profileValues.filter((profile) => profile?.ready === true).length;
-    const profilesReady = profileValues.length >= stats.playerCount && readyProfiles >= stats.playerCount;
-    if (stats.playerCount < 2 || !profilesReady || stats.readyCount < stats.playerCount) return false;
+    // Evaluate readiness against the current room membership, not the raw
+    // profile map. Trystero can briefly retain a departed profile or deliver a
+    // peer's Ready update before its profile appears in getAll(). Membership
+    // changes and profile onChange events call this method again, so a short
+    // replication delay cannot strand the grid after every visible player is
+    // ready.
+    // Use Trystero's unique-user roster as the source of truth. Peer events are
+    // per connection and may arrive after user presence/profile events; waiting
+    // for peerUsers alone can strand a fully-ready four-driver grid.
+    const activeUserIds = new Set([this.userId, ...this.getConnectedUserIds()].filter(Boolean));
+    const activeProfiles = Array.from(activeUserIds, (userId) => profiles[userId]).filter(Boolean);
+    const allActiveUsersKnown = activeUserIds.size >= stats.playerCount
+      && activeProfiles.length >= stats.playerCount;
+    const allActiveUsersReady = allActiveUsersKnown
+      && Array.from(activeUserIds).every((userId) => profiles[userId]?.ready === true);
+    const activeSlots = Array.from(activeUserIds, userId => profiles[userId]?.spawnSlot);
+    const allGridSlotsValid = activeSlots.length === stats.playerCount
+      && activeSlots.every(slot => Number.isInteger(slot) && slot >= 0 && slot <= 3)
+      && new Set(activeSlots).size === stats.playerCount;
+    if (stats.playerCount < 2 || !allActiveUsersReady || !allGridSlotsValid || stats.readyCount < stats.playerCount) return false;
     const laps = Number(this.worldConfig?.laps || 3);
     if (!Number.isInteger(laps) || laps < 1 || laps > 20) return false;
     this.raceCountdownSent = true;
     this.sessionStarted = true;
-    const startAt = Date.now() + 900;
-    this.controlAction?.send({ kind: "race-countdown", laps, durationMs: 3000, startAt }).catch((error) => {
-      this.emitStatus(`Could not synchronize the race start: ${error?.message || "connection interrupted"}`);
+    const startAt = Date.now() + 1800;
+    this.countdownMessageId = `${this.userId}:${Date.now()}:countdown`;
+    this.countdownAcks = new Set([this.userId]);
+    this.countdownExpectedUsers = this.getConnectedUserIds();
+    this.countdownRetryDeadline = Date.now() + 12000;
+    const participants = Array.from(activeUserIds).map(userId => {
+      const profile = profiles[userId] || {};
+      return {
+        userId,
+        name: String(profile.name || (userId === this.userId ? "Host" : "Driver")).slice(0, 22),
+        modelId: profile.modelId === "porsche992" ? "porsche992" : "laferrari",
+        color: /^#[0-9a-f]{6}$/i.test(profile.color || "") ? profile.color : this.colorFor(userId),
+        spawnSlot: Number.isInteger(profile.spawnSlot) ? profile.spawnSlot : -1
+      };
     });
-    this.callbacks.onCountdown?.({ laps, durationMs: 3000, startAt });
-    this.emitStatus(`All drivers ready · starting a ${laps}-lap race.`);
+    const message = { kind: "race-countdown", id: this.countdownMessageId, laps, durationMs: 3000, startAt, participants };
+    this.sendControlWithRetry("race-countdown", message);
+    this.callbacks.onCountdown?.({ laps, durationMs: 3000, startAt, participants });
+    this.emitStatus(`All drivers ready · synchronizing the ${laps}-lap race start.`);
     return true;
+  }
+  rejectLateJoin(message) {
+    if (this.joinRejected) return false;
+    this.joinRejected = true;
+    const error = new Error(message || "This race has already started. Leave this room and join the next race.");
+    if (this.worldConfigPending) {
+      const pending = this.worldConfigPending;
+      clearTimeout(pending.timeout);
+      clearInterval(pending.retry);
+      this.worldConfigPending = null;
+      pending.reject(error);
+    }
+    if (this.spawnSlotPending) {
+      const pending = this.spawnSlotPending;
+      clearTimeout(pending.timeout);
+      clearInterval(pending.retry);
+      this.spawnSlotPending = null;
+      pending.reject(error);
+    }
+    this.emitStatus(error.message);
+    this.callbacks.onGameAlreadyStarted?.({ message: error.message });
+    return true;
+  }
+  getConnectedUserIds() {
+    const ids = new Set(this.peerUsers.values());
+    const users = this.room?.getUsers?.();
+    if (users && typeof users === "object") {
+      for (const userId of Object.keys(users)) ids.add(userId);
+    }
+    ids.delete(this.userId);
+    for (const departedId of this.departedUsers) ids.delete(departedId);
+    return ids;
+  }
+  controlAckSet(kind) {
+    return kind === "game-start" ? this.gameStartAcks : this.countdownAcks;
+  }
+  controlMessageId(kind) {
+    return kind === "game-start" ? this.gameStartMessageId : this.countdownMessageId;
+  }
+  controlRetryTimer(kind) {
+    return kind === "game-start" ? this.gameStartRetryTimer : this.countdownRetryTimer;
+  }
+  setControlRetryTimer(kind, timer) {
+    if (kind === "game-start") this.gameStartRetryTimer = timer;
+    else this.countdownRetryTimer = timer;
+  }
+  controlRetryDeadline(kind) {
+    return kind === "game-start" ? this.gameStartRetryDeadline : this.countdownRetryDeadline;
+  }
+  checkControlDelivery(kind) {
+    if (!this.isHost || !["game-start", "race-countdown"].includes(kind)) return false;
+    const messageId = this.controlMessageId(kind);
+    if (!messageId) return true;
+    const acknowledgements = this.controlAckSet(kind);
+    const expected = kind === "game-start" ? this.gameStartExpectedUsers : this.countdownExpectedUsers;
+    const missing = [...expected].filter(userId => !this.departedUsers.has(userId) && !acknowledgements.has(userId));
+    if (!missing.length) {
+      const timer = this.controlRetryTimer(kind);
+      if (timer) clearTimeout(timer);
+      this.setControlRetryTimer(kind, null);
+      this.callbacks.onControlDelivery?.({ kind, complete: true, missing: [] });
+      return true;
+    }
+    return false;
+  }
+  sendControlWithRetry(kind, message) {
+    if (!this.isHost || !this.controlAction) return false;
+    const deliver = () => {
+      if (!this.room || this.controlMessageId(kind) !== message.id) return;
+      if (this.checkControlDelivery(kind)) return;
+      if (Date.now() >= this.controlRetryDeadline(kind)) {
+        this.setControlRetryTimer(kind, null);
+        const expected = kind === "game-start" ? this.gameStartExpectedUsers : this.countdownExpectedUsers;
+        const missing = [...expected].filter(userId => !this.departedUsers.has(userId) && !this.controlAckSet(kind).has(userId));
+        this.callbacks.onControlDelivery?.({ kind, complete: false, missing });
+        this.emitStatus(`Multiplayer ${kind === "game-start" ? "grid setup" : "race start"} confirmation is still missing from ${missing.length} player${missing.length === 1 ? "" : "s"}. Check their connection before continuing.`);
+        return;
+      }
+      this.controlAction.send(message).catch(error => {
+        this.emitStatus(`Multiplayer ${kind === "game-start" ? "grid setup" : "race start"} send hiccup: ${error?.message || "connection interrupted"}. Retrying…`);
+      });
+      if (this.checkControlDelivery(kind)) return;
+      this.setControlRetryTimer(kind, setTimeout(deliver, 600));
+    };
+    deliver();
+    return true;
+  }
+  clearControlRetryTimers() {
+    if (this.gameStartRetryTimer) clearTimeout(this.gameStartRetryTimer);
+    if (this.countdownRetryTimer) clearTimeout(this.countdownRetryTimer);
+    this.gameStartRetryTimer = null;
+    this.countdownRetryTimer = null;
   }
   sendWorldConfig(peerId) {
     if (!this.isHost || !this.worldAction || !this.worldConfig || !this.userId || !peerId) return false;
@@ -603,6 +797,7 @@ class MultiplayerClient {
     this.callbacks.onWorldConfig?.(config);
   }
   requestWorldConfig(timeoutMs = 2e4) {
+    if (this.joinRejected) return Promise.reject(new Error("This race has already started. Leave this room and join the next race."));
     if (this.isHost && this.worldConfig) return Promise.resolve(this.worldConfig);
     if (this.receivedWorldConfig) return Promise.resolve(this.receivedWorldConfig);
     if (!this.worldAction || !this.room) return Promise.reject(new Error("Join a multiplayer room before requesting its track settings."));
@@ -619,16 +814,20 @@ class MultiplayerClient {
       this.worldAction.send({ kind: "request-config", protocol: WORLD_PROTOCOL }).catch(() => {
       });
     };
-    request();
+    // Arm cleanup handles before sending. A very fast/synchronous local
+    // delivery can resolve the request during request(), and must still be
+    // able to clear both handles rather than leaking a repeating retry timer.
     pending.retry = setInterval(request, 1100);
     pending.timeout = setTimeout(() => {
       clearInterval(pending.retry);
       if (this.worldConfigPending === pending) this.worldConfigPending = null;
       rejectPending(new Error("The room host did not provide its map selection. Ask the host to update the game and recreate the room."));
     }, Math.max(3e3, timeoutMs));
+    request();
     return promise;
   }
   requestSpawnSlot(timeoutMs = 12000) {
+    if (this.joinRejected) return Promise.reject(new Error("This race has already started. Leave this room and join the next race."));
     if (!this.room || !this.userId) return Promise.reject(new Error("Join a multiplayer room before requesting a starting position."));
     if (this.isHost) {
       this.spawnSlot = 0;
@@ -649,7 +848,8 @@ class MultiplayerClient {
         this.emitStatus(`Could not request a starting position: ${error?.message || "connection interrupted"}`);
       });
     };
-    request();
+    // Arm retry/timeout cleanup before sending: an immediate spawn response
+    // must be able to clear the timers even on a very fast local connection.
     pending.retry = setInterval(request, 650);
     pending.timeout = setTimeout(() => {
       if (this.spawnSlotPending !== pending) return;
@@ -657,6 +857,7 @@ class MultiplayerClient {
       this.spawnSlotPending = null;
       rejectPending(new Error("The host did not assign a starting position. Rejoin the room and try again."));
     }, Math.max(3000, timeoutMs));
+    request();
     return promise;
   }
   update(now, localSnapshot) {
@@ -730,16 +931,23 @@ class MultiplayerClient {
   }
   getStats() {
     const peers = this.room?.getPeers?.() || {};
+    // Count unique connected users rather than peer endpoints. A Trystero user
+    // can have more than one peer connection, and getUsers()/leave events can
+    // briefly disagree while a disconnect is propagating. Reuse the normalized
+    // roster so departed users are removed consistently from both the lobby
+    // counter and the host's Ready gate.
+    const connectedUserIds = this.getConnectedUserIds();
+    const peerCount = connectedUserIds.size;
     const latencyValues = [];
     for (const peerId of Object.keys(peers)) {
       const samples = this.peerPings.get(peerId) || [];
       if (samples.length) latencyValues.push(samples[samples.length - 1]);
     }
     const averagePing = latencyValues.length ? Math.round(latencyValues.reduce((sum, value) => sum + value, 0) / latencyValues.length) : null;
-    const peerCount = Object.keys(peers).length;
     const playerCount = peerCount + 1;
     const profiles = this.getProfiles();
-    const readyCount = Object.values(profiles).filter((profile) => profile?.ready === true).length;
+    const activeUserIds = new Set([this.userId, ...connectedUserIds].filter(Boolean));
+    const readyCount = [...activeUserIds].filter((userId) => profiles[userId]?.ready === true).length;
     return {
       peerCount,
       playerCount,
@@ -761,6 +969,7 @@ class MultiplayerClient {
     this.callbacks.onStats?.(this.getStats());
   }
   async disconnect() {
+    this.clearControlRetryTimers();
     for (const unsubscribe of this._unsubs.splice(0)) {
       try {
         unsubscribe();
@@ -802,6 +1011,15 @@ class MultiplayerClient {
     this.peerClockSamples.clear();
     this.peerUsers.clear();
     this.departedUsers.clear();
+    this.hostDisconnected = false;
+    this.joinRejected = false;
+    this.clearControlRetryTimers();
+    this.gameStartMessageId = "";
+    this.gameStartAcks.clear();
+    this.gameStartExpectedUsers.clear();
+    this.countdownMessageId = "";
+    this.countdownAcks.clear();
+    this.countdownExpectedUsers.clear();
     this.pendingPings.clear();
     this.snapshotSendBusy = false;
     this.lastSnapshotSend = 0;

@@ -601,3 +601,16 @@ kbd { background: rgba(16, 29, 39, .86); border-color: rgba(175, 209, 227, .19);
     padding: 8px;
   }
 }
+
+/* The normal running-engine rule hides the engine CTA so the H-pattern shifter
+   can take its place. During the multiplayer grid that same CTA becomes READY,
+   so explicitly keep it visible after the engine starts. */
+.app.mp-grid-prestart .gear-pod[data-engine-running="true"] #startEngineDriveMode {
+  display: flex !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+.app.mp-grid-prestart .gear-pod[data-engine-running="true"] #startEngineDriveMode:disabled {
+  opacity: .72 !important;
+}

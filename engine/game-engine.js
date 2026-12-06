@@ -210,6 +210,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let multiplayerRaceFinished = false;
   let multiplayerCountdownStartedAt = 0;
   let multiplayerCountdownPhase = "";
+  let multiplayerGreenShownAt = 0;
   let carAudioLoadPromise = Promise.resolve();
   let activeModelId = null;
   let modelLoadToken = 0;
@@ -235,6 +236,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let lastSuspensionFeedbackAt = -Infinity;
   let engineVibrationPhase = 0;
   let chaseCam = true, orbitDragging = false;
+  let raceCameraTransition = null;
   let manualOrbitInteraction = false;
   let autoGear = false, autoRange = "D", autoClutch = false, autoShifting = false, autoShiftTime = 0, autoTarget = 0;
   const carPos = new THREE.Vector3();
@@ -3302,11 +3304,12 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   function isMultiplayerGridPreparation() {
     return currentExperience === "multiplayer"
       && Boolean(mpClient?.room)
+      && !mpClient?.hostDisconnected
       && appShell?.classList.contains("mp-grid-prestart")
       && !multiplayerRaceStarted;
   }
   function toggleLocalMultiplayerReady() {
-    if (!mpClient?.room || currentExperience !== "multiplayer" || !mpClient.gameStarted || mpClient.sessionStarted
+    if (!mpClient?.room || mpClient.hostDisconnected || currentExperience !== "multiplayer" || !mpClient.gameStarted || mpClient.sessionStarted
       || multiplayerCountdownActive || multiplayerRaceStarted || multiplayerRaceFinished) return false;
     if (!engineRunning || engineStarting || engineStalled) {
       if (driveMsg) {
@@ -4177,7 +4180,8 @@ deg)`;
     }
     if (mpReadyButton) {
       const localReady = Boolean(mpClient?.localReady);
-      mpReadyButton.hidden = !gameStarted;
+      const hostUnavailableBeforeRace = Boolean(mpClient?.hostDisconnected && !mpClient?.sessionStarted);
+      mpReadyButton.hidden = !gameStarted || hostUnavailableBeforeRace;
       mpReadyButton.disabled = !gameStarted || !mpClient?.room || Boolean(mpClient?.sessionStarted) || !engineRunning || engineStarting || engineStalled;
       mpReadyButton.textContent = mpClient?.sessionStarted ? "RACE STARTING" : localReady ? "READY ✓ · CANCEL" : "READY";
       mpReadyButton.classList.toggle("is-ready", localReady);
@@ -4185,6 +4189,7 @@ deg)`;
     }
     if (mpLobbyReady) {
       if (!mpClient?.room) mpLobbyReady.textContent = "Connecting to the room…";
+      else if (mpClient?.hostDisconnected && !mpClient?.sessionStarted) mpLobbyReady.textContent = "HOST DISCONNECTED · This race cannot start. Leave the room and create or join another room.";
       else if (!gameStarted && isRoomHost && playerCount < 2) mpLobbyReady.textContent = `Room is open. Share the code and wait for drivers to join (${playerCount}/4 connected).`;
       else if (!gameStarted && isRoomHost && !canHostStart) mpLobbyReady.textContent = `${playerCount} drivers connected. Waiting for everyone to finish loading and receive a starting position.`;
       else if (!gameStarted && isRoomHost) mpLobbyReady.textContent = `${playerCount} drivers are ready in the lobby. Start the game when everyone is connected.`;
@@ -5110,21 +5115,49 @@ deg)`;
     if (value % 10 === 3) return `${value}RD`;
     return `${value}TH`;
   }
+  function captureMultiplayerRaceParticipants(participants = []) {
+    if (!mpClient?.room) return;
+    const profiles = mpClient.getProfiles?.() || {};
+    const supplied = Array.isArray(participants) ? participants : [];
+    const ids = supplied.map(item => item?.userId).filter(id => typeof id === "string" && id.length);
+    // The host's countdown participant list is the immutable official grid.
+    // Do not merge in users who join the room after the race has been released.
+    const discovered = ids.length ? [] : [...Object.keys(profiles), mpClient.userId].filter(Boolean);
+    raceParticipantIds = [...new Set(ids.length ? ids : discovered)];
+    const snapshots = new Map();
+    for (const id of raceParticipantIds) {
+      const suppliedProfile = supplied.find(item => item?.userId === id) || {};
+      const liveProfile = profiles[id] || {};
+      snapshots.set(id, {
+        ...suppliedProfile,
+        ...liveProfile,
+        name: String(liveProfile.name || suppliedProfile.name || (id === mpClient.userId ? "You" : "Driver")),
+        modelId: liveProfile.modelId === "porsche992" || suppliedProfile.modelId === "porsche992" ? "porsche992" : "laferrari",
+        color: liveProfile.color || suppliedProfile.color || "#8ca3b2",
+        spawnSlot: Number.isInteger(liveProfile.spawnSlot) ? liveProfile.spawnSlot : Number.isInteger(suppliedProfile.spawnSlot) ? suppliedProfile.spawnSlot : -1
+      });
+    }
+    if (mpClient.userId && !snapshots.has(mpClient.userId)) {
+      snapshots.set(mpClient.userId, { name: "You", modelId: activeModelId || "laferrari", spawnSlot: multiplayerSpawnSlot });
+    }
+    raceParticipantSnapshots = snapshots;
+    raceDriverCount = Math.max(1, raceParticipantIds.length);
+  }
   function startMultiplayerRaceTracking() {
     raceTrackingActive = Boolean(raceTrackGeometry && mpClient?.room);
     raceProgressDistance = 0;
     racePosition = 1;
     racePositionsByUser = new Map();
-    raceParticipantSnapshots = new Map();
     const profiles = mpClient?.getProfiles?.() || {};
-    raceParticipantIds = [...new Set([...Object.keys(profiles), mpClient?.userId].filter(Boolean))];
+    // Participants are captured when the countdown is received, not at green.
+    // This retains a driver as DNF if they disconnect during red/yellow.
+    if (!raceParticipantIds.length) captureMultiplayerRaceParticipants();
     for (const [userId, profile] of Object.entries(profiles)) {
-      raceParticipantSnapshots.set(userId, { ...profile });
+      if (!raceParticipantIds.includes(userId)) continue;
+      const previous = raceParticipantSnapshots.get(userId) || {};
+      raceParticipantSnapshots.set(userId, { ...previous, ...profile });
     }
-    if (mpClient?.userId && !raceParticipantSnapshots.has(mpClient.userId)) {
-      raceParticipantSnapshots.set(mpClient.userId, { name: "You", modelId: activeModelId || "laferrari", spawnSlot: multiplayerSpawnSlot });
-    }
-    raceDriverCount = Math.max(1, raceParticipantIds.length, Number(mpClient?.getStats?.().playerCount) || 1);
+    raceDriverCount = Math.max(1, raceParticipantIds.length);
     multiplayerRaceResultsComplete = false;
     multiplayerRaceStartAtPerf = multiplayerCountdownStartedAt + 2000;
     if (mpRaceResultsOverlay) mpRaceResultsOverlay.hidden = true;
@@ -5196,13 +5229,12 @@ deg)`;
   function rememberMultiplayerRaceProfiles(profiles = {}) {
     if (!raceTrackingActive || !profiles || typeof profiles !== "object") return;
     for (const [userId, profile] of Object.entries(profiles)) {
+      if (!raceParticipantIds.includes(userId)) continue;
       const previousSnapshot = raceParticipantSnapshots.get(userId);
-      if (!previousSnapshot) raceParticipantIds.push(userId);
       // Preserve the latest replicated profile immediately when it arrives,
       // including an immutable finish time before a peer can disconnect.
       raceParticipantSnapshots.set(userId, { ...(previousSnapshot || {}), ...profile });
     }
-    raceParticipantIds = [...new Set(raceParticipantIds)];
   }
   function updateRaceStandings(now, remoteStates = []) {
     if (!raceTrackingActive || !mpClient?.room || !mpClient.worldReady || now - lastRaceStandingsAt < 100) return;
@@ -5226,7 +5258,7 @@ deg)`;
       });
     }
     for (const [userId, profile] of Object.entries(profiles)) {
-      if (userId === selfId) continue;
+      if (userId === selfId || !raceParticipantIds.includes(userId)) continue;
       const remote = remoteByUser.get(userId);
       participants.push({
         id: userId,
@@ -5253,15 +5285,13 @@ deg)`;
     const ranked = rankRaceParticipants(participants);
     racePositionsByUser = new Map(ranked.map(entry => [entry.id, entry.position]));
     racePosition = racePositionsByUser.get(selfId) || 1;
-    raceDriverCount = Math.max(1, ranked.length);
+    raceDriverCount = Math.max(1, raceParticipantIds.length, ranked.length);
     updateRacePositionHUD();
     updateRaceLapHUD();
     maybeShowMultiplayerRaceResults(profiles);
   }
   function maybeShowMultiplayerRaceResults(profiles = mpClient?.getProfiles?.() || {}) {
     if (multiplayerRaceResultsComplete || !mpClient?.room || !raceParticipantIds.length) return false;
-    const stats = mpClient.getStats?.() || {};
-    if (raceParticipantIds.length < Math.max(1, Number(stats.playerCount) || 1)) return false;
     const departed = mpClient.getDepartedUsers?.() || new Set();
     if (!areMultiplayerRaceResultsComplete(raceParticipantIds, profiles, departed)) return false;
     const results = buildMultiplayerRaceResults(raceParticipantIds, profiles, departed, raceParticipantSnapshots);
@@ -5301,6 +5331,38 @@ deg)`;
       mpRaceResultsRows.append(row);
     }
   }
+  function startRaceCameraTransition(worldPosition, worldTarget, durationMs = 440, onComplete = null) {
+    if (!camera || !orbit || !worldPosition || !worldTarget) return false;
+    const base = carPos.clone();
+    raceCameraTransition = {
+      startedAt: performance.now(),
+      durationMs: Math.max(120, Number(durationMs) || 440),
+      fromPositionOffset: camera.position.clone().sub(base),
+      toPositionOffset: worldPosition.clone().sub(base),
+      fromTargetOffset: orbit.target.clone().sub(base),
+      toTargetOffset: worldTarget.clone().sub(base),
+      onComplete: typeof onComplete === "function" ? onComplete : null
+    };
+    orbit.enabled = false;
+    orbit.autoRotate = false;
+    return true;
+  }
+  function updateRaceCameraTransition(now) {
+    const transition = raceCameraTransition;
+    if (!transition || !camera || !orbit) return;
+    const linear = clamp((now - transition.startedAt) / transition.durationMs, 0, 1);
+    const eased = linear * linear * (3 - 2 * linear);
+    const positionOffset = transition.fromPositionOffset.clone().lerp(transition.toPositionOffset, eased);
+    const targetOffset = transition.fromTargetOffset.clone().lerp(transition.toTargetOffset, eased);
+    camera.position.copy(carPos).add(positionOffset);
+    orbit.target.copy(carPos).add(targetOffset);
+    camera.lookAt(orbit.target);
+    if (linear >= 1) {
+      const onComplete = transition.onComplete;
+      raceCameraTransition = null;
+      onComplete?.();
+    }
+  }
   function setRaceStartPhase(phase) {
     if (!phase || !raceSignal) return;
     multiplayerCountdownPhase = phase;
@@ -5314,34 +5376,55 @@ deg)`;
       if (orbit) { orbit.enabled = false; orbit.autoRotate = false; }
       const sideX = -Math.cos(carHeading);
       const sideZ = Math.sin(carHeading);
-      orbit?.target.set(carPos.x, 0.9, carPos.z);
-      camera.position.set(carPos.x + sideX * 7.2, 2.55, carPos.z + sideZ * 7.2);
-      camera.lookAt(carPos.x, 0.85, carPos.z);
+      const target = new THREE.Vector3(carPos.x, 0.9, carPos.z);
+      const position = new THREE.Vector3(carPos.x + sideX * 7.2, 2.55, carPos.z + sideZ * 7.2);
+      // Camera 1: smooth exterior side shot for the red-light hold.
+      startRaceCameraTransition(position, target, 440);
       return;
     }
     if (phase === "yellow") {
       if (raceStartTitle) raceStartTitle.textContent = "YELLOW LIGHT";
       if (raceStartSubtitle) raceStartSubtitle.textContent = "2 · GET READY";
+      raceCameraTransition = null;
       if (!setCockpit(true, true)) {
-        // Keep the current camera shot if a vehicle has no usable cockpit rig.
-        if (driveMsg) {
-          driveMsg.textContent = "YELLOW LIGHT · GET READY";
-          driveMsg.className = "drive-msg show warn";
-        }
+        // Camera 2 fallback for a car without a usable cockpit node: a close,
+        // low front three-quarter view still gives the yellow phase its own shot.
+        const forwardX = Math.sin(carHeading);
+        const forwardZ = Math.cos(carHeading);
+        const sideX = -Math.cos(carHeading);
+        const sideZ = Math.sin(carHeading);
+        const target = new THREE.Vector3(carPos.x, 0.9, carPos.z);
+        const position = new THREE.Vector3(
+          carPos.x + forwardX * 4.6 + sideX * 1.15,
+          1.35,
+          carPos.z + forwardZ * 4.6 + sideZ * 1.15
+        );
+        chaseCam = false;
+        startRaceCameraTransition(position, target, 360);
       }
       return;
     }
     if (phase === "green") {
+      multiplayerGreenShownAt = performance.now();
       if (raceStartTitle) raceStartTitle.textContent = "GREEN LIGHT";
       if (raceStartSubtitle) raceStartSubtitle.textContent = "1 · GO!";
       // Green is the official race start. Restore the complete driving dock
-      // only now, after the local and remote start clocks reach this phase.
+      // and smoothly return to the normal chase camera while the grid unlocks.
       appShell.classList.remove("mp-grid-prestart");
       appShell.classList.add("mp-grid-race-started");
+      const previousPosition = camera.position.clone();
+      const previousTarget = orbit?.target.clone();
       setCockpit(false, true);
-      if (orbit) orbit.enabled = true;
-      resetCameraBehindCar();
-      setChase(true);
+      const chasePosition = camera.position.clone();
+      const chaseTarget = orbit?.target.clone();
+      if (previousTarget && orbit) orbit.target.copy(previousTarget);
+      camera.position.copy(previousPosition);
+      chaseCam = false;
+      if (orbit) orbit.enabled = false;
+      startRaceCameraTransition(chasePosition, chaseTarget, 520, () => {
+        if (orbit) orbit.enabled = true;
+        setChase(true);
+      });
       multiplayerGridLocked = false;
       multiplayerRaceStarted = true;
       if (!raceTrackingActive) startMultiplayerRaceTracking();
@@ -5355,14 +5438,21 @@ deg)`;
   function updateMultiplayerCountdown(now) {
     if (!multiplayerCountdownActive) return;
     if (now < multiplayerCountdownStartedAt) return;
-    if (raceStartOverlay?.hidden) {
-      raceStartOverlay.hidden = false;
-      setRaceStartPhase("red");
-    }
+    if (raceStartOverlay?.hidden) raceStartOverlay.hidden = false;
     const elapsed = Math.max(0, now - multiplayerCountdownStartedAt);
-    const phase = elapsed < 1000 ? "red" : elapsed < 2000 ? "yellow" : elapsed < 3000 ? "green" : "done";
-    if (phase !== "done" && phase !== multiplayerCountdownPhase) setRaceStartPhase(phase);
-    if (phase === "done") {
+    // Always advance monotonically through the signal phases. If a mobile
+    // browser drops a long frame or resumes from background after the nominal
+    // three seconds, the previous implementation could jump straight to
+    // "done" without ever applying green, leaving every car grid-locked.
+    const desiredPhase = elapsed < 1000 ? "red" : elapsed < 2000 ? "yellow" : "green";
+    const phaseOrder = { "": -1, red: 0, yellow: 1, green: 2 };
+    if ((phaseOrder[desiredPhase] ?? -1) > (phaseOrder[multiplayerCountdownPhase] ?? -1)) {
+      setRaceStartPhase(desiredPhase);
+    }
+    // Show green for at least 700 ms on a device that resumes late, while
+    // preserving the normal one-second green window when frames are healthy.
+    const greenVisibleFor = now - multiplayerGreenShownAt;
+    if (elapsed >= 3000 && multiplayerCountdownPhase === "green" && greenVisibleFor >= 700) {
       multiplayerCountdownActive = false;
       if (raceStartOverlay) raceStartOverlay.hidden = true;
       if (raceLapPanel) raceLapPanel.hidden = !raceTrackingActive;
@@ -5403,11 +5493,13 @@ deg)`;
     multiplayerStartInProgress = true;
     try {
       multiplayerRaceLapCount = Math.max(1, Math.min(20, Math.round(Number(config.laps || multiplayerRaceLapCount || 3))));
+      captureMultiplayerRaceParticipants(config.participants || []);
       multiplayerGridLocked = true;
       multiplayerRaceFinished = false;
       multiplayerRaceStarted = false;
       multiplayerCountdownActive = true;
       multiplayerCountdownPhase = "";
+      multiplayerGreenShownAt = 0;
       const hostScheduledStartAt = Number(config.startAt);
       const mappedStartAt = Number.isFinite(hostScheduledStartAt)
         ? mpClient?.getLocalTimeForHostTimestamp?.(hostScheduledStartAt)
@@ -5516,7 +5608,34 @@ deg)`;
             renderMultiplayerStats();
           },
           onGameStart: () => { enterMultiplayerGrid(); },
-          onGameAlreadyStarted: () => renderMultiplayerStatus("This room has already started. Please join a new room."),
+          onGameAlreadyStarted: ({ message } = {}) => renderMultiplayerStatus(message || "This room has already started. Please join a new room."),
+          onHostLeft: ({ raceInProgress } = {}) => {
+            if (raceInProgress) {
+              renderMultiplayerStatus("The host disconnected after the countdown. Continue racing; the host will appear as DNF unless their finish was already recorded.");
+              return;
+            }
+            multiplayerGridLocked = true;
+            multiplayerCountdownActive = false;
+            multiplayerRaceStarted = false;
+            multiplayerRaceFinished = false;
+            multiplayerCountdownPhase = "";
+            multiplayerGreenShownAt = 0;
+            raceCameraTransition = null;
+            if (orbit) orbit.enabled = true;
+            if (raceStartOverlay) raceStartOverlay.hidden = true;
+            if (raceLapPanel) raceLapPanel.hidden = true;
+            appShell.classList.remove("mp-grid-active", "mp-grid-prestart", "mp-grid-race-started");
+            appShell.classList.add("mp-lobby-active");
+            openMultiplayerPanel(true);
+            setMultiplayerView("lobby");
+            if (mpStartGameButton) mpStartGameButton.hidden = true;
+            if (mpReadyButton) mpReadyButton.hidden = true;
+            if (mpLobbyKicker) mpLobbyKicker.textContent = "ROOM CLOSED";
+            if (mpLobbyTitle) mpLobbyTitle.textContent = "The host left the room.";
+            if (mpLobbySubtitle) mpLobbySubtitle.textContent = "The race was cancelled before the countdown. Leave this room and create or join another room.";
+            renderMultiplayerStats();
+            renderMultiplayerRoster();
+          },
           onCountdown: (config) => { void beginMultiplayerCountdown(config); }
         });
       }
@@ -5536,6 +5655,7 @@ deg)`;
         turn: turnUrls.length ? { urls: turnUrls, username: turnUsername, credential: turnCredential } : null
       });
       if (currentExperience !== "multiplayer") return;
+      if (mpClient.joinRejected) throw new Error("This room has already started. Leave this room and join the next race.");
       if (!isHost) {
         const peerDeadline = Date.now() + 15e3;
         while (currentExperience === "multiplayer" && Date.now() < peerDeadline && mpClient.getStats().peerCount === 0) {
@@ -5548,9 +5668,11 @@ deg)`;
         renderMultiplayerStatus("Host found. Receiving the shared track settings…");
         const receivedWorldConfig = await mpClient.requestWorldConfig(25e3);
         if (currentExperience !== "multiplayer") return;
+        if (mpClient.joinRejected) throw new Error("This room has already started. Leave this room and join the next race.");
         renderMultiplayerStatus("Building the host's track on this device…");
         await prepareMultiplayerWorld(receivedWorldConfig);
         if (currentExperience !== "multiplayer") return;
+        if (mpClient.joinRejected) throw new Error("This room has already started. Leave this room and join the next race.");
       }
       mpClient.setWorldReady(false);
       mpRoomCode.value = connected.code;
@@ -5570,6 +5692,8 @@ deg)`;
       multiplayerRaceStarted = false;
       multiplayerRaceFinished = false;
       multiplayerCountdownPhase = "";
+      multiplayerGreenShownAt = 0;
+      raceCameraTransition = null;
       raceTrackingActive = false;
       if (raceLapPanel) raceLapPanel.hidden = true;
       if (raceStartOverlay) raceStartOverlay.hidden = true;
@@ -5688,6 +5812,9 @@ deg)`;
       multiplayerRaceStarted = false;
       multiplayerRaceFinished = false;
       multiplayerCountdownPhase = "";
+      multiplayerGreenShownAt = 0;
+      raceCameraTransition = null;
+      if (orbit) orbit.enabled = true;
       appShell.classList.remove("mp-grid-active", "mp-grid-prestart", "mp-grid-race-started", "mp-lobby-active");
       if (raceStartOverlay) raceStartOverlay.hidden = true;
       if (raceLapPanel) raceLapPanel.hidden = true;
@@ -7088,6 +7215,7 @@ deg)`;
     });
 
     const renderedPhysics = applyInterpolatedPhysicsState(physicsFrame.alpha, renderDt);
+    updateRaceCameraTransition(time);
     renderSoloAiOpponents(physicsFrame.alpha);
     if (mpClient?.room && mpClient.worldReady) updateLocalRaceProgress(time);
     if (currentExperience === "open-world" && soloRaceSession) {
@@ -7143,7 +7271,7 @@ deg)`;
       renderControlUI();
     }
     updateCockpit(renderDt);
-    if (!(cockpit && cockpit.active) && (!chaseCam || orbitDragging || orbit.autoRotate || orbitDampingFrames > 0)) {
+    if (!raceCameraTransition && !(cockpit && cockpit.active) && (!chaseCam || orbitDragging || orbit.autoRotate || orbitDampingFrames > 0)) {
       orbit.update();
       if (orbitDampingFrames > 0) orbitDampingFrames--;
     }

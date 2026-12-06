@@ -38,11 +38,13 @@ test('Create/Join room stays in a separate lobby until the host starts the game'
 
 test('host Start Game is gated on two or more players and every assigned spawn slot', () => {
   const api = section(multiplayer, '  canStartGame() {', '  setReady(ready = true)');
-  assert.match(api, /stats\.playerCount >= 2 && this\.spawnSlots\.size >= stats\.playerCount/);
-  assert.match(api, /this\.controlAction\.send\(\{ kind: "game-start", startAt \}\)/);
+  assert.match(api, /stats\.playerCount >= 2/);
+  assert.match(api, /activeUsers\.size === stats\.playerCount/);
+  assert.match(api, /new Set\(activeSlots\)\.size === stats\.playerCount/);
+  assert.match(api, /this\.sendControlWithRetry\("game-start", message\)/);
   assert.match(api, /this\.callbacks\.onGameStart\?\.\(\{ startAt \}\)/);
   assert.match(multiplayer, /message\.kind === "game-start" && !this\.isHost && context\.userId === this\.hostUserId/);
-  assert.match(multiplayer, /!this\.gameStarted \|\| this\.sessionStarted \|\| !this\.profileState/);
+  assert.match(multiplayer, /!this\.gameStarted \|\| this\.hostDisconnected \|\| this\.sessionStarted \|\| !this\.profileState/);
   assert.match(game, /onGameStart: \(\) => \{ enterMultiplayerGrid\(\); \}/);
   assert.match(game, /mpStartGameButton\?\.addEventListener\("click"/);
 });
