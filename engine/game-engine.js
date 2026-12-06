@@ -3406,8 +3406,8 @@ deg)`;
         startEngineDriveButton.title = waitingForStartSignal
           ? "All drivers are ready. The synchronized race start sequence is running."
           : canMarkReady
-            ? "Press to confirm or cancel your race readiness."
-            : engineStartHelp;
+            ? `Press ${engineStartKeyLabel} on PC or tap this button to confirm/cancel Ready.`
+            : `${engineStartHelp} After the engine starts, press ${engineStartKeyLabel} again to mark Ready.`;
         startEngineDriveButton.classList.toggle("active", canMarkReady && Boolean(mpClient?.localReady));
         startEngineDriveButton.classList.toggle("is-ready", canMarkReady && Boolean(mpClient?.localReady));
       } else {
@@ -7409,7 +7409,16 @@ deg)`;
     }
     if (action("startEngine")) {
       prevent();
-      requestEngineStart();
+      // The same PC key has two deliberate phases on the multiplayer grid:
+      // first start the engine, then confirm/cancel Ready once it is running.
+      // Ignore key-repeat so holding S cannot toggle Ready repeatedly.
+      if (event.repeat) return;
+      if (isMultiplayerGridPreparation() && engineRunning && !engineStarting && !engineStalled) {
+        toggleLocalMultiplayerReady();
+        renderControlUI();
+      } else {
+        requestEngineStart();
+      }
       return;
     }
   }, { passive: false });

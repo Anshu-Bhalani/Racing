@@ -288,7 +288,7 @@ export const appMarkup = `
 
           <div class="pod gear-pod" data-engine-running="false">
             <div class="pod-head"><span>Transmission</span><b id="transmissionTypeLabel">6-speed H-pattern training</b></div>
-            <button id="startEngineDriveMode" class="btn btn-primary btn-lg engine-cta" type="button" title="Press S to start in neutral. If a gear is selected, hold Shift while pressing S.">Start engine (S)</button>
+            <button id="startEngineDriveMode" class="btn btn-primary btn-lg engine-cta" type="button" title="Press S to start the engine. During the multiplayer starting grid, press S again after the engine starts to mark Ready.">Start engine (S)</button>
             <div class="gear-box" id="gearBox">
               <svg id="gearGate" viewBox="0 0 210 150" role="slider" aria-label="Gear shifter" tabindex="0">
                 <defs>
@@ -673,7 +673,7 @@ export const appMarkup = `
         <h3>Telemetry</h3>
         <section class="telemetry settings-telemetry" aria-label="Driving telemetry">
           <div class="tm-head">
-            <button id="startEngine" class="btn btn-primary btn-sm" type="button" title="Press S to start in neutral. If a gear is selected, hold Shift while pressing S.">Start engine (S)</button>
+            <button id="startEngine" class="btn btn-primary btn-sm" type="button" title="Press S to start the engine. During the multiplayer starting grid, press S again after the engine starts to mark Ready.">Start engine (S)</button>
           </div>
           <div class="tm-grid">
             <div class="tm" data-bar="throttleValue"><span>Throttle</span><strong id="throttleValue">0%</strong><i class="tm-bar tm-throttle"><u></u></i></div>

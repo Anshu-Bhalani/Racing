@@ -100,7 +100,7 @@ export const KEYBOARD_BINDING_GROUPS = Object.freeze([
   {
     title: 'Vehicle',
     actions: [
-      ['startEngine', 'Start engine'],
+      ['startEngine', 'Start engine / Multiplayer Ready'],
       ['resetCar', 'Reset car'],
       ['toggleTiltSteering', 'Toggle tilt steering'],
       ['toggleSound', 'Toggle sound']
