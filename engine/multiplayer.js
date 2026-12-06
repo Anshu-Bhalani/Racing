@@ -1,0 +1,700 @@
+import { joinRoom } from "trystero";
+const APP_ID = "com.ferrari-porsche-driving-simulator.multiplayer.v7";
+const SEND_INTERVAL_MS = 40;
+const INTERPOLATION_DELAY_MS = 100;
+const MAX_EXTRAPOLATION_MS = 120;
+const MAX_SNAPSHOT_QUEUE = 16;
+const WORLD_PROTOCOL = 4;
+const PLAYER_COLORS = Object.freeze(["#ff4d5e", "#32d5ff", "#ffd166", "#b58cff"]);
+const finite = (value) => typeof value === "number" && Number.isFinite(value);
+function normalizeWorldConfig(value) {
+  if (!value || value.protocol !== WORLD_PROTOCOL) throw new Error("This room uses an unsupported track-sync protocol. Update every player to the same game version.");
+  const lengthKm = Number(value.lengthKm);
+  const seed = Number(value.seed);
+  if (value.mapChoice !== "random") throw new Error("This game version supports generated 1–20 km circuits only. Recreate the room with the latest game version.");
+  if (!Number.isInteger(lengthKm) || lengthKm < 1 || lengthKm > 20) throw new Error("The room host sent an invalid track length.");
+  if (!Number.isInteger(seed) || seed < 1 || seed > 4294967295) throw new Error("The room host sent an invalid generated-track seed.");
+  const layoutHash = String(value.layoutHash || "");
+  const laps = Number(value.laps ?? 3);
+  if (!/^[0-9a-f]{8}$/i.test(layoutHash)) throw new Error("The host did not send a valid generated-track fingerprint.");
+  if (!Number.isInteger(laps) || laps < 1 || laps > 20) throw new Error("The host sent an invalid lap count. Choose between 1 and 20 laps.");
+  return Object.freeze({ protocol: WORLD_PROTOCOL, mapChoice: "random", lengthKm, seed: seed >>> 0, layoutHash, laps });
+}
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const wrapAngleDelta = (a, b) => {
+  let delta = (b - a) % (Math.PI * 2);
+  if (delta > Math.PI) delta -= Math.PI * 2;
+  if (delta < -Math.PI) delta += Math.PI * 2;
+  return delta;
+};
+const lerpAngle = (a, b, t) => a + wrapAngleDelta(a, b) * t;
+function normalizeSnapshot(raw) {
+  let view = null;
+  let extended = false;
+  if (raw instanceof Uint8Array) {
+    if (raw.byteLength !== 64 && raw.byteLength !== 68 && raw.byteLength !== 72) return null;
+    view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    extended = raw.byteLength >= 68;
+  } else if (raw instanceof ArrayBuffer) {
+    if (raw.byteLength !== 64 && raw.byteLength !== 68 && raw.byteLength !== 72) return null;
+    view = new DataView(raw);
+    extended = raw.byteLength >= 68;
+  }
+  if (!view) return null;
+  const hasRaceProgress = view.byteLength === 72;
+  const values = Array.from({ length: hasRaceProgress ? 17 : extended ? 16 : 15 }, (_, index) => view.getFloat32(index * 4, true));
+  const [
+    x,
+    z,
+    heading,
+    speed,
+    yawRate,
+    steering,
+    wheelSpin,
+    wheelSpinRate,
+    pitch,
+    roll,
+    gearValue,
+    throttle,
+    brake,
+    rpm,
+    running,
+    damageValue,
+    raceProgressValue
+  ] = values;
+  if (![x, z, heading, speed].every(finite)) return null;
+  return {
+    x: clamp(x, -1e5, 1e5),
+    z: clamp(z, -1e5, 1e5),
+    heading: clamp(heading, -Math.PI * 100, Math.PI * 100),
+    speed: clamp(speed, -20, 90),
+    yawRate: finite(yawRate) ? clamp(yawRate, -4, 4) : 0,
+    steering: finite(steering) ? clamp(steering, -360, 360) : 0,
+    wheelSpin: finite(wheelSpin) ? wheelSpin : 0,
+    wheelSpinRate: finite(wheelSpinRate) ? clamp(wheelSpinRate, -120, 120) : 0,
+    pitch: finite(pitch) ? clamp(pitch, -0.15, 0.15) : 0,
+    roll: finite(roll) ? clamp(roll, -0.15, 0.15) : 0,
+    gear: finite(gearValue) ? clamp(Math.round(gearValue), -1, 6) : 0,
+    throttle: finite(throttle) ? clamp(throttle, 0, 100) : 0,
+    brake: finite(brake) ? clamp(brake, 0, 100) : 0,
+    rpm: finite(rpm) ? clamp(rpm, 0, 1e4) : 0,
+    engineRunning: running >= 0.5,
+    damage: extended && finite(damageValue) ? clamp(damageValue, 0, 100) : 0,
+    raceProgress: hasRaceProgress && finite(raceProgressValue) ? clamp(raceProgressValue, -1e7, 1e7) : 0,
+    seq: view.getUint32(view.byteLength - 4, true)
+  };
+}
+function encodeSnapshot(snapshot, seq) {
+  const buffer = new ArrayBuffer(72);
+  const view = new DataView(buffer);
+  const values = [
+    snapshot.x,
+    snapshot.z,
+    snapshot.heading,
+    snapshot.speed,
+    snapshot.yawRate,
+    snapshot.steering,
+    snapshot.wheelSpin,
+    snapshot.wheelSpinRate,
+    snapshot.pitch,
+    snapshot.roll,
+    snapshot.gear,
+    snapshot.throttle,
+    snapshot.brake,
+    snapshot.rpm,
+    snapshot.engineRunning ? 1 : 0,
+    snapshot.damage,
+    snapshot.raceProgress
+  ];
+  values.forEach((value, index) => view.setFloat32(index * 4, Number(value) || 0, true));
+  view.setUint32(68, seq >>> 0, true);
+  return new Uint8Array(buffer);
+}
+function interpolateSnapshots(a, b, t) {
+  const out = {};
+  for (const key of ["x", "z", "speed", "steering", "wheelSpin", "wheelSpinRate", "pitch", "roll", "yawRate", "throttle", "brake", "rpm", "damage", "raceProgress"]) {
+    out[key] = a[key] + (b[key] - a[key]) * t;
+  }
+  out.heading = lerpAngle(a.heading, b.heading, t);
+  out.gear = t < 0.5 ? a.gear : b.gear;
+  out.engineRunning = t < 0.5 ? a.engineRunning : b.engineRunning;
+  out.seq = Math.max(a.seq, b.seq);
+  return out;
+}
+class MultiplayerClient {
+  constructor(callbacks = {}) {
+    this.callbacks = callbacks;
+    this.room = null;
+    this.roomCode = "";
+    this.isHost = false;
+    this.userId = "";
+    this.peerId = "";
+    this.profileState = null;
+    this.carAction = null;
+    this.pingAction = null;
+    this.worldAction = null;
+    this.controlAction = null;
+    this.worldConfig = null;
+    this.receivedWorldConfig = null;
+    this.worldConfigPending = null;
+    this.worldReady = false;
+    this.hostUserId = "";
+    this.localReady = false;
+    this.sessionStarted = false;
+    this.raceCountdownSent = false;
+    this.snapshotQueues = /* @__PURE__ */ new Map();
+    this.peerPings = /* @__PURE__ */ new Map();
+    this.pendingPings = /* @__PURE__ */ new Map();
+    this.localSeq = 0;
+    this.lastSnapshotSend = 0;
+    this.lastPingSend = 0;
+    this.snapshotSendBusy = false;
+    this.pingSeq = 0;
+    this._unsubs = [];
+    this._lastError = "";
+    this.spawnSlots = new Map();
+    this.spawnSlot = -1;
+    this.spawnSlotPending = null;
+  }
+  static createRoomCode() {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const bytes = new Uint8Array(9);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("");
+  }
+  async connect({ code, isHost = false, name = "Driver", modelId = "laferrari", turn = null, worldConfig = null, lapCount = 3 } = {}) {
+    const normalizedCode = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 16);
+    if (normalizedCode.length < 6) throw new Error("Room code must contain at least 6 letters or numbers.");
+    if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+      throw new Error("Multiplayer requires HTTPS or localhost so WebRTC and secure browser cryptography are available.");
+    }
+    await this.disconnect();
+    this.roomCode = normalizedCode;
+    this.isHost = Boolean(isHost);
+    this.worldReady = false;
+    this.receivedWorldConfig = null;
+    this.worldConfigPending = null;
+    this.hostUserId = "";
+    this.localReady = false;
+    this.sessionStarted = false;
+    this.raceCountdownSent = false;
+    this.spawnSlots.clear();
+    this.spawnSlot = -1;
+    this.spawnSlotPending = null;
+    this.worldConfig = this.isHost ? normalizeWorldConfig({ ...worldConfig, laps: lapCount }) : null;
+    this._lastError = "";
+    this.emitStatus(isHost ? "Creating private room…" : "Joining room…");
+    const config = {
+      appId: APP_ID,
+      identity: "none",
+      password: `drive-room:${normalizedCode}`,
+      maxUsers: 4
+    };
+    if (turn && Array.isArray(turn.urls) && turn.urls.length) {
+      config.turnConfig = [{
+        urls: turn.urls.length === 1 ? turn.urls[0] : turn.urls,
+        ...turn.username ? { username: turn.username } : {},
+        ...turn.credential ? { credential: turn.credential } : {}
+      }];
+    }
+    this.room = joinRoom(config, `fpr-drive-${normalizedCode}`);
+    this.carAction = this.room.makeAction("car-state");
+    this.pingAction = this.room.makeAction("mp-ping");
+    this.worldAction = this.room.makeAction("world-config");
+    this.controlAction = this.room.makeAction("room-control");
+    this._unsubs.push(this.controlAction.onMessage((message, context) => {
+      if (!message || !context?.peerId) return;
+      if (message.kind === "spawn-request" && this.isHost) {
+        const requestingUserId = context.userId;
+        if (!requestingUserId || requestingUserId === this.userId) return;
+        let slot = this.spawnSlots.get(requestingUserId);
+        if (!Number.isInteger(slot)) {
+          const occupied = new Set(this.spawnSlots.values());
+          slot = [1, 2, 3].find((candidate) => !occupied.has(candidate));
+          if (slot === undefined) {
+            this.controlAction.send({ kind: "spawn-denied", reason: "This room already has four drivers." }, { target: context.peerId }).catch(() => {});
+            return;
+          }
+          this.spawnSlots.set(requestingUserId, slot);
+        }
+        this.controlAction.send({ kind: "spawn-assigned", slot }, { target: context.peerId }).catch((error) => {
+          this.emitStatus(`Could not assign a starting position: ${error?.message || "connection interrupted"}`);
+        });
+        return;
+      }
+      if (message.kind === "spawn-assigned" && !this.isHost && context.userId === this.hostUserId) {
+        const slot = Number(message.slot);
+        if (!Number.isInteger(slot) || slot < 1 || slot > 3) return;
+        this.spawnSlot = slot;
+        const pending = this.spawnSlotPending;
+        if (pending) {
+          clearTimeout(pending.timeout);
+          clearInterval(pending.retry);
+          this.spawnSlotPending = null;
+          pending.resolve(slot);
+        }
+        return;
+      }
+      if (message.kind === "spawn-denied" && !this.isHost && context.userId === this.hostUserId) {
+        const pending = this.spawnSlotPending;
+        if (pending) {
+          clearTimeout(pending.timeout);
+          clearInterval(pending.retry);
+          this.spawnSlotPending = null;
+          pending.reject(new Error(message.reason || "The room could not assign a starting position."));
+        }
+        return;
+      }
+      if (message.kind === "race-countdown" && !this.isHost && context.userId === this.hostUserId) {
+        const laps = Number(message.laps);
+        if (!Number.isInteger(laps) || laps < 1 || laps > 20 || this.sessionStarted) return;
+        this.sessionStarted = true;
+        this.raceCountdownSent = true;
+        const startAt = Number(message.startAt);
+        this.callbacks.onCountdown?.({ laps, durationMs: 3000, startAt: Number.isFinite(startAt) ? startAt : Date.now() });
+        this.emitStatus(`Race starting · ${laps} lap${laps === 1 ? "" : "s"}. Get ready.`);
+        return;
+      }
+      if (message.kind === "race-in-progress" && !this.isHost && context.userId === this.hostUserId) {
+        this.emitStatus("This race has already started. Create or join a new room for the next race.");
+      }
+    }));
+    this._unsubs.push(this.worldAction.onMessage((message, context) => {
+      if (!message || !context?.peerId) return;
+      if (message.kind === "request-config" && message.protocol === WORLD_PROTOCOL && this.isHost) {
+        this.sendWorldConfig(context.peerId);
+        return;
+      }
+      if (message.kind === "config" && !this.isHost && message.protocol === WORLD_PROTOCOL && typeof message.hostUserId === "string" && context.userId === message.hostUserId) {
+        try {
+          this.hostUserId = message.hostUserId;
+          const config2 = normalizeWorldConfig(message.config);
+          this.receiveWorldConfig({ ...config2, hostUserId: message.hostUserId });
+        } catch (error) {
+          this.emitStatus(error?.message || "The room host sent an invalid world configuration.");
+        }
+      }
+    }));
+    this._unsubs.push(this.carAction.onMessage((raw, context) => {
+      if (!this.worldReady) return;
+      const snapshot = normalizeSnapshot(raw);
+      if (!snapshot || !context?.peerId || context.userId === this.userId) return;
+      let queue = this.snapshotQueues.get(context.peerId);
+      if (!queue) {
+        queue = { userId: context.userId, items: [] };
+        this.snapshotQueues.set(context.peerId, queue);
+      }
+      queue.userId = context.userId;
+      const last = queue.items[queue.items.length - 1];
+      if (last && snapshot.seq <= last.state.seq) return;
+      queue.items.push({ at: performance.now(), state: snapshot });
+      if (queue.items.length > MAX_SNAPSHOT_QUEUE) queue.items.shift();
+    }));
+    this._unsubs.push(this.pingAction.onMessage((message, context) => {
+      if (!message || !context?.peerId) return;
+      if (message.kind === "ping" && typeof message.id === "string") {
+        this.pingAction.send({ kind: "pong", id: message.id }, { target: context.peerId }).catch(() => {
+        });
+      } else if (message.kind === "pong" && typeof message.id === "string") {
+        const pending = this.pendingPings.get(message.id);
+        if (!pending) return;
+        this.pendingPings.delete(message.id);
+        const rtt = Math.max(0, performance.now() - pending.at);
+        const previous = this.peerPings.get(context.peerId) || [];
+        previous.push(rtt);
+        if (previous.length > 5) previous.shift();
+        this.peerPings.set(context.peerId, previous);
+        this.emitStats();
+      }
+    }));
+    const self = await this.room.getSelf();
+    this.userId = self.userId;
+    this.peerId = self.peerId;
+    if (this.isHost) {
+      this.hostUserId = this.userId;
+      this.spawnSlot = 0;
+      this.spawnSlots.set(this.userId, 0);
+      if (this.worldConfig) this.worldConfig = Object.freeze({ ...this.worldConfig, hostUserId: this.userId });
+    }
+    this.profileState = this.room.makeUserState("driver", {
+      name: "Driver",
+      modelId: "laferrari",
+      color: "#e34b4b",
+      ready: false,
+      finished: false
+    }, {
+      maxBytes: 512,
+      validate: (value) => value && typeof value.name === "string" && value.name.length <= 22
+        && ["laferrari", "porsche992"].includes(value.modelId)
+        && /^#[0-9a-f]{6}$/i.test(value.color)
+        && (value.spawnSlot === undefined || Number.isInteger(value.spawnSlot) && value.spawnSlot >= 0 && value.spawnSlot <= 3)
+        && (value.ready === undefined || typeof value.ready === "boolean")
+        && (value.finished === undefined || typeof value.finished === "boolean")
+    });
+    this._unsubs.push(this.profileState.onChange(() => {
+      this.emitProfiles();
+      this.emitStats();
+      this.tryAutoStartRace();
+    }, { replay: true }));
+    this.profileState.set({
+      name: String(name || "Driver").trim().slice(0, 22) || "Driver",
+      modelId: modelId === "porsche992" ? "porsche992" : "laferrari",
+      color: this.colorFor(this.userId),
+      ready: false,
+      finished: false
+    });
+    this._unsubs.push(this.room.onPeerJoin(({ peerId }) => {
+      this.emitStats();
+      if (this.isHost && peerId) {
+        this.sendWorldConfig(peerId);
+        if (this.sessionStarted) {
+          this.controlAction?.send({ kind: "race-in-progress" }, { target: peerId }).catch(() => {});
+        }
+      }
+    }, { replay: true }));
+    this._unsubs.push(this.room.onPeerLeave(({ peerId }) => {
+      if (peerId) {
+        this.snapshotQueues.delete(peerId);
+        this.peerPings.delete(peerId);
+      }
+      this.emitStats();
+    }));
+    this._unsubs.push(this.room.onUserJoin(() => {
+      this.emitProfiles();
+      this.emitStats();
+      this.tryAutoStartRace();
+    }, { replay: true }));
+    this._unsubs.push(this.room.onUserLeave(({ userId }) => {
+      if (this.isHost && userId && userId !== this.userId) this.spawnSlots.delete(userId);
+      for (const [peerId, queue] of this.snapshotQueues) {
+        if (queue.userId === userId) {
+          this.snapshotQueues.delete(peerId);
+          this.peerPings.delete(peerId);
+        }
+      }
+      this.emitProfiles();
+      this.emitStats();
+      this.tryAutoStartRace();
+    }));
+    this._unsubs.push(this.room.onError((error) => {
+      const code2 = error?.code || "network-error";
+      let message = error?.message || code2;
+      if (code2 === "room-full") message = "This room already has four drivers.";
+      else if (code2 === "decrypt-failed") message = "Room code is incorrect or the invite is invalid.";
+      else if (code2 === "peer-connect-failed") message = turn?.urls?.length ? "A peer could not connect. Check the TURN server URL and credentials." : "A peer could not connect directly. This network may require TURN fallback; add your TURN details under Advanced.";
+      else if (code2 === "relay-failed") message = "Could not reach the Trystero signaling relays. Check the internet connection or try again.";
+      this._lastError = message;
+      this.emitStatus(message);
+      this.emitStats();
+    }));
+    this.emitProfiles();
+    this.emitStats();
+    this.emitStatus(isHost ? `Room ${normalizedCode} created. Waiting for drivers…` : `Joined room ${normalizedCode}. Connecting to peers…`);
+    return { userId: this.userId, peerId: this.peerId, code: normalizedCode };
+  }
+  colorFor(id, slot = -1) {
+    if (Number.isInteger(slot) && slot >= 0 && slot < PLAYER_COLORS.length) return PLAYER_COLORS[slot];
+    const palette = PLAYER_COLORS;
+    let hash = 0;
+    for (const ch of String(id || "")) hash = hash * 31 + ch.charCodeAt(0) >>> 0;
+    return palette[hash % palette.length];
+  }
+  updateProfile({ name, modelId } = {}) {
+    if (!this.profileState) return;
+    const current = this.profileState.get() || {};
+    this.profileState.set({
+      ...current,
+      name: String(name ?? current.name ?? "Driver").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim().slice(0, 22) || "Driver",
+      modelId: modelId === "porsche992" || modelId === "laferrari" ? modelId : current.modelId || "laferrari",
+      color: current.color || this.colorFor(this.userId),
+      ready: Boolean(current.ready),
+      finished: Boolean(current.finished)
+    });
+    this.emitProfiles();
+  }
+  setSpawnSlot(slot) {
+    if (!this.profileState || !Number.isInteger(slot) || slot < 0 || slot > 3) return false;
+    const current = this.profileState.get() || {};
+    this.profileState.set({ ...current, spawnSlot: slot, color: PLAYER_COLORS[slot] });
+    return true;
+  }
+  setWorldReady(ready) {
+    this.worldReady = Boolean(ready);
+  }
+  setReady(ready = true) {
+    if (!this.room || this.sessionStarted || !this.profileState) return false;
+    this.localReady = Boolean(ready);
+    const current = this.profileState.get() || {};
+    this.profileState.set({ ...current, ready: this.localReady });
+    this.emitProfiles();
+    this.emitStats();
+    this.tryAutoStartRace();
+    return true;
+  }
+  markReady() { return this.setReady(true); }
+  setRaceFinished(finished = true) {
+    if (!this.profileState) return false;
+    const current = this.profileState.get() || {};
+    this.profileState.set({ ...current, finished: Boolean(finished) });
+    this.emitProfiles();
+    this.emitStats();
+    return true;
+  }
+  tryAutoStartRace() {
+    if (!this.isHost || !this.room || this.sessionStarted || this.raceCountdownSent) return false;
+    const stats = this.getStats();
+    const profiles = this.getProfiles();
+    // A multiplayer grid needs at least two connected drivers. Count ready
+    // profiles rather than relying on profile object ordering, which can differ
+    // as Trystero replicates user state across peers.
+    const profileValues = Object.values(profiles);
+    const readyProfiles = profileValues.filter((profile) => profile?.ready === true).length;
+    const profilesReady = profileValues.length >= stats.playerCount && readyProfiles >= stats.playerCount;
+    if (stats.playerCount < 2 || !profilesReady || stats.readyCount < stats.playerCount) return false;
+    const laps = Number(this.worldConfig?.laps || 3);
+    if (!Number.isInteger(laps) || laps < 1 || laps > 20) return false;
+    this.raceCountdownSent = true;
+    this.sessionStarted = true;
+    const startAt = Date.now() + 900;
+    this.controlAction?.send({ kind: "race-countdown", laps, durationMs: 3000, startAt }).catch((error) => {
+      this.emitStatus(`Could not synchronize the race start: ${error?.message || "connection interrupted"}`);
+    });
+    this.callbacks.onCountdown?.({ laps, durationMs: 3000, startAt });
+    this.emitStatus(`All drivers ready · starting a ${laps}-lap race.`);
+    return true;
+  }
+  sendWorldConfig(peerId) {
+    if (!this.isHost || !this.worldAction || !this.worldConfig || !this.userId || !peerId) return false;
+    this.worldAction.send({ kind: "config", protocol: WORLD_PROTOCOL, hostUserId: this.userId, config: { protocol: WORLD_PROTOCOL, mapChoice: this.worldConfig.mapChoice, lengthKm: this.worldConfig.lengthKm, seed: this.worldConfig.seed, layoutHash: this.worldConfig.layoutHash, laps: this.worldConfig.laps } }, { target: peerId }).catch((error) => this.emitStatus(`Could not sync track settings: ${error?.message || "connection interrupted"}`));
+    return true;
+  }
+  receiveWorldConfig(config) {
+    if (this.receivedWorldConfig) return;
+    this.receivedWorldConfig = config;
+    const pending = this.worldConfigPending;
+    if (pending) {
+      clearTimeout(pending.timeout);
+      clearInterval(pending.retry);
+      this.worldConfigPending = null;
+      pending.resolve(config);
+    }
+    this.callbacks.onWorldConfig?.(config);
+  }
+  requestWorldConfig(timeoutMs = 2e4) {
+    if (this.isHost && this.worldConfig) return Promise.resolve(this.worldConfig);
+    if (this.receivedWorldConfig) return Promise.resolve(this.receivedWorldConfig);
+    if (!this.worldAction || !this.room) return Promise.reject(new Error("Join a multiplayer room before requesting its track settings."));
+    if (this.worldConfigPending) return this.worldConfigPending.promise;
+    let resolvePending, rejectPending;
+    const promise = new Promise((resolve, reject) => {
+      resolvePending = resolve;
+      rejectPending = reject;
+    });
+    const pending = { promise, resolve: resolvePending, reject: rejectPending, timeout: null, retry: null };
+    this.worldConfigPending = pending;
+    const request = () => {
+      if (!this.worldAction || this.receivedWorldConfig) return;
+      this.worldAction.send({ kind: "request-config", protocol: WORLD_PROTOCOL }).catch(() => {
+      });
+    };
+    request();
+    pending.retry = setInterval(request, 1100);
+    pending.timeout = setTimeout(() => {
+      clearInterval(pending.retry);
+      if (this.worldConfigPending === pending) this.worldConfigPending = null;
+      rejectPending(new Error("The room host did not provide its map selection. Ask the host to update the game and recreate the room."));
+    }, Math.max(3e3, timeoutMs));
+    return promise;
+  }
+  requestSpawnSlot(timeoutMs = 12000) {
+    if (!this.room || !this.userId) return Promise.reject(new Error("Join a multiplayer room before requesting a starting position."));
+    if (this.isHost) {
+      this.spawnSlot = 0;
+      return Promise.resolve(0);
+    }
+    if (Number.isInteger(this.spawnSlot) && this.spawnSlot >= 1 && this.spawnSlot <= 3) return Promise.resolve(this.spawnSlot);
+    if (this.spawnSlotPending) return this.spawnSlotPending.promise;
+    let resolvePending, rejectPending;
+    const promise = new Promise((resolve, reject) => {
+      resolvePending = resolve;
+      rejectPending = reject;
+    });
+    const pending = { promise, resolve: resolvePending, reject: rejectPending, timeout: null, retry: null };
+    this.spawnSlotPending = pending;
+    const request = () => {
+      if (this.spawnSlotPending !== pending || !this.controlAction) return;
+      this.controlAction.send({ kind: "spawn-request" }).catch((error) => {
+        this.emitStatus(`Could not request a starting position: ${error?.message || "connection interrupted"}`);
+      });
+    };
+    request();
+    pending.retry = setInterval(request, 650);
+    pending.timeout = setTimeout(() => {
+      if (this.spawnSlotPending !== pending) return;
+      clearInterval(pending.retry);
+      this.spawnSlotPending = null;
+      rejectPending(new Error("The host did not assign a starting position. Rejoin the room and try again."));
+    }, Math.max(3000, timeoutMs));
+    return promise;
+  }
+  update(now, localSnapshot) {
+    if (!this.room) return;
+    if (this.worldReady && localSnapshot && !this.snapshotSendBusy && now - this.lastSnapshotSend >= SEND_INTERVAL_MS) {
+      this.lastSnapshotSend = now;
+      const payload = encodeSnapshot(localSnapshot, ++this.localSeq);
+      this.snapshotSendBusy = true;
+      this.carAction.send(payload).catch((error) => this.emitStatus(`Multiplayer send hiccup: ${error?.message || "connection interrupted"}`)).finally(() => {
+        this.snapshotSendBusy = false;
+      });
+    }
+    if (now - this.lastPingSend >= 2e3) {
+      this.lastPingSend = now;
+      const peers = this.room.getPeers();
+      for (const peerId of Object.keys(peers || {})) {
+        const id = `${this.peerId}:${++this.pingSeq}`;
+        this.pendingPings.set(id, { at: now, peerId });
+        this.pingAction.send({ kind: "ping", id }, { target: peerId }).catch(() => {
+          this.pendingPings.delete(id);
+        });
+      }
+      for (const [id, info] of this.pendingPings) {
+        if (now - info.at > 8e3) this.pendingPings.delete(id);
+      }
+    }
+  }
+  getRemoteStates(renderAt = performance.now() - INTERPOLATION_DELAY_MS) {
+    const result = [];
+    for (const [peerId, queue] of this.snapshotQueues) {
+      const items = queue.items;
+      if (!items.length) continue;
+      while (items.length > 2 && items[1].at < renderAt - 400) items.shift();
+      let before = null;
+      let after = null;
+      for (const item of items) {
+        if (item.at <= renderAt) before = item;
+        else {
+          after = item;
+          break;
+        }
+      }
+      let state;
+      if (before && after) {
+        const span = Math.max(1, after.at - before.at);
+        state = interpolateSnapshots(before.state, after.state, clamp((renderAt - before.at) / span, 0, 1));
+      } else if (before) {
+        state = { ...before.state };
+        const ahead = clamp((renderAt - before.at) / 1e3, 0, MAX_EXTRAPOLATION_MS / 1e3);
+        state.x += Math.sin(state.heading) * state.speed * ahead;
+        state.z += Math.cos(state.heading) * state.speed * ahead;
+        state.heading += state.yawRate * ahead;
+        state.wheelSpin += state.wheelSpinRate * ahead;
+      } else {
+        state = { ...items[0].state };
+      }
+      const latestAge = performance.now() - items[items.length - 1].at;
+      result.push({
+        peerId,
+        userId: queue.userId,
+        state,
+        stale: latestAge > 900,
+        profile: this.profileState?.get(queue.userId) || { name: "Driver", modelId: "laferrari", color: this.colorFor(queue.userId) }
+      });
+    }
+    return result;
+  }
+  getProfiles() {
+    return this.profileState?.getAll() || {};
+  }
+  getStats() {
+    const peers = this.room?.getPeers?.() || {};
+    const latencyValues = [];
+    for (const peerId of Object.keys(peers)) {
+      const samples = this.peerPings.get(peerId) || [];
+      if (samples.length) latencyValues.push(samples[samples.length - 1]);
+    }
+    const averagePing = latencyValues.length ? Math.round(latencyValues.reduce((sum, value) => sum + value, 0) / latencyValues.length) : null;
+    const peerCount = Object.keys(peers).length;
+    const playerCount = peerCount + 1;
+    const profiles = this.getProfiles();
+    const readyCount = Object.values(profiles).filter((profile) => profile?.ready === true).length;
+    return {
+      peerCount,
+      playerCount,
+      readyCount: Math.min(playerCount, readyCount),
+      averagePing,
+      latencies: Object.fromEntries(Object.entries(peers).map(([peerId, info]) => [peerId, {
+        ping: (this.peerPings.get(peerId) || []).slice(-1)[0] ?? null,
+        direct: Boolean(info?.direct)
+      }]))
+    };
+  }
+  emitStatus(message) {
+    this.callbacks.onStatus?.(message);
+  }
+  emitProfiles() {
+    this.callbacks.onProfiles?.(this.getProfiles(), this.userId);
+  }
+  emitStats() {
+    this.callbacks.onStats?.(this.getStats());
+  }
+  async disconnect() {
+    for (const unsubscribe of this._unsubs.splice(0)) {
+      try {
+        unsubscribe();
+      } catch (_) {
+      }
+    }
+    const room = this.room;
+    this.room = null;
+    if (this.worldConfigPending) {
+      clearTimeout(this.worldConfigPending.timeout);
+      clearInterval(this.worldConfigPending.retry);
+      this.worldConfigPending.reject(new Error("Disconnected before the host track settings arrived."));
+      this.worldConfigPending = null;
+    }
+    this.profileState = null;
+    this.carAction = null;
+    this.pingAction = null;
+    this.worldAction = null;
+    this.controlAction = null;
+    this.worldConfig = null;
+    this.receivedWorldConfig = null;
+    this.worldReady = false;
+    this.hostUserId = "";
+    if (this.spawnSlotPending) {
+      clearTimeout(this.spawnSlotPending.timeout);
+      clearInterval(this.spawnSlotPending.retry);
+      this.spawnSlotPending.reject(new Error("Disconnected before a starting position was assigned."));
+      this.spawnSlotPending = null;
+    }
+    this.spawnSlots.clear();
+    this.spawnSlot = -1;
+    this.localReady = false;
+    this.sessionStarted = false;
+    this.raceCountdownSent = false;
+    this.snapshotQueues.clear();
+    this.peerPings.clear();
+    this.pendingPings.clear();
+    this.snapshotSendBusy = false;
+    this.lastSnapshotSend = 0;
+    this.lastPingSend = 0;
+    const code = this.roomCode;
+    this.roomCode = "";
+    this.isHost = false;
+    this.userId = "";
+    this.peerId = "";
+    if (room) {
+      try {
+        await room.leave();
+      } catch (error) {
+        console.warn("Could not leave multiplayer room cleanly:", error);
+      }
+    }
+    this.emitProfiles();
+    this.emitStats();
+    this.emitStatus(code ? "Disconnected from multiplayer." : "Offline. Create a room or join with a room code.");
+  }
+}
+export {
+  MultiplayerClient
+};
