@@ -15,6 +15,7 @@ import { prepareWheelRig as preparePorscheWheelRig } from "../cars/porsche/js/ve
 import { createRandomCircuitMap } from "../map/js/generation/random-track-generator.js";
 import { normaliseTrackGeometry, locateOnRoute } from "../map/js/navigation/minimap.js";
 import { createRaceProgressTracker, updateRaceProgressTracker, rankRaceParticipants } from "./race-positions.js";
+import { areMultiplayerRaceResultsComplete, buildMultiplayerRaceResults } from "./multiplayer-race-results.js";
 import { createSoloRaceSession, startSoloRaceSession, updateSoloRaceSession, abandonSoloRaceSession, interpolateGhostPose, createSoloRaceRecordKey, createSoloGhostKey } from "./race-session.js";
 import { createAiRaceField, startAiRaceField, updateAiRaceField, stopAiRaceField } from "./ai-racing.js";
 import { resolveRegisteredTrackComponentCollisions } from "../map/js/core/track-component-collision.js";
@@ -63,6 +64,12 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   const raceLapPanel = document.getElementById("raceLap");
   const raceLapNumber = document.getElementById("raceLapNumber");
   const raceLapTotal = document.getElementById("raceLapTotal");
+  const mpRaceResultsOverlay = document.getElementById("mpRaceResultsOverlay");
+  const mpRaceResultsRows = document.getElementById("mpRaceResultsRows");
+  const mpRaceResultsTitle = document.getElementById("mpRaceResultsTitle");
+  const mpRaceResultsSubtitle = document.getElementById("mpRaceResultsSubtitle");
+  const mpRaceResultsButton = document.getElementById("mpRaceResultsButton");
+  const mpRaceResultsClose = document.getElementById("mpRaceResultsClose");
   const soloRaceHUD = document.getElementById("soloRaceHUD");
   const soloRaceModeLabel = document.getElementById("soloRaceModeLabel");
   const soloRaceGridLabel = document.getElementById("soloRaceGridLabel");
@@ -153,6 +160,8 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   const mpRoomLobbyView = document.getElementById("mpRoomLobbyView");
   const mpAdvancedSettings = document.querySelector(".mp-advanced");
   const mpReadyButton = document.getElementById("mpReadyButton");
+  const mpStartGameButton = document.getElementById("mpStartGameButton");
+  const resetCameraButton = document.getElementById("resetCameraButton");
   const mpRaceConfigLine = document.getElementById("mpRaceConfigLine");
   const mpWorldSetup = document.getElementById("mpWorldSetup");
   const mpRandomTrackLength = document.getElementById("mpRandomTrackLength");
@@ -188,6 +197,10 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let racePosition = 1;
   let raceDriverCount = 1;
   let racePositionsByUser = new Map();
+  let raceParticipantIds = [];
+  let raceParticipantSnapshots = new Map();
+  let multiplayerRaceResultsComplete = false;
+  let multiplayerRaceStartAtPerf = 0;
   let lastRaceStandingsAt = 0;
   let lastRaceProgressAt = 0;
   let multiplayerRaceLapCount = 3;
@@ -210,6 +223,8 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let wheelRig = [];
   let carPivot, carTilt, keyLight;
   let multiplayerSpawnSlot = -1;
+  let multiplayerGridPrepared = false;
+  let multiplayerGridStartPending = false;
   let collisionDamageState = createCollisionDamageState();
   let vehicleDamage = 0;
   let damageSmokeGroup = null, damageSmokeParticles = [], damageSmokeTexture = null;
@@ -220,6 +235,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let lastSuspensionFeedbackAt = -Infinity;
   let engineVibrationPhase = 0;
   let chaseCam = true, orbitDragging = false;
+  let manualOrbitInteraction = false;
   let autoGear = false, autoRange = "D", autoClutch = false, autoShifting = false, autoShiftTime = 0, autoTarget = 0;
   const carPos = new THREE.Vector3();
   let lastTrackPositionPublish = 0;
@@ -977,8 +993,9 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     "pointerdown",
     (e) => {
       if (autoGear || authenticTransmissionMode) return;
-      if (e.pointerType === "touch" || e.pointerType === "mouse" && e.button !== 0) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
+      try { gearGate.setPointerCapture(e.pointerId); } catch (_) { /* Capture is best-effort. */ }
       const p = gatePoint(e);
       gateDrag = {
         id: e.pointerId,
@@ -993,8 +1010,9 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   clutchPedal.addEventListener(
     "pointerdown",
     (e) => {
-      if (e.pointerType === "touch" || e.pointerType === "mouse" && e.button !== 0) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
+      try { clutchPedal.setPointerCapture(e.pointerId); } catch (_) { /* Capture is best-effort. */ }
       clutchPointers.set(
         e.pointerId,
         {
@@ -1009,9 +1027,8 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   window.addEventListener(
     "pointermove",
     (e) => {
-      // Touch pedals and the shifter use the legacy multi-touch fallback below.
-      // Steering uses Pointer Events directly so touch dragging remains reliable.
-      if (e.pointerType === "touch" && steeringPointerId !== e.pointerId) return;
+      // Pointer Events support independent simultaneous touch identifiers, so
+      // clutch, shifter, accelerator and steering can all be active together.
       const clutchPointer = clutchPointers.get(e.pointerId);
       if (clutchPointer) {
         e.preventDefault();
@@ -1059,8 +1076,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     if (!el) return null;
     return el.id;
   };
-  const touchKey = (identifier) => `touch:${identifier}
-`;
+  const touchKey = (identifier) => `touch:${identifier}`;
   const updateTouchPointer = (identifier, touch) => {
     const active = touchRoles.get(identifier);
     if (!active) return;
@@ -1094,6 +1110,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   window.addEventListener(
     "touchstart",
     (event) => {
+      if ("PointerEvent" in window) return;
       for (const touch of event.changedTouches) {
         const role = touchControlFromTarget(touch.target);
         if (!role) continue;
@@ -1149,6 +1166,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   window.addEventListener(
     "touchmove",
     (event) => {
+      if ("PointerEvent" in window) return;
       let handled = false;
       for (const touch of event.changedTouches) {
         if (!touchRoles.has(touch.identifier)) continue;
@@ -1165,6 +1183,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   window.addEventListener(
     "touchend",
     (event) => {
+      if ("PointerEvent" in window) return;
       for (const touch of event.changedTouches) {
         const target = touch.target;
         if (target && target.closest && target.closest("#startEngine, #startEngineDriveMode")) requestEngineStart();
@@ -1179,6 +1198,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   window.addEventListener(
     "touchcancel",
     (event) => {
+      if ("PointerEvent" in window) return;
       for (const touch of event.changedTouches) releaseTouchPointer(touch.identifier);
     },
     {
@@ -1563,13 +1583,18 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       "start",
       () => {
         orbitDragging = true;
+        manualOrbitInteraction = true;
         orbitDampingFrames = 0;
       }
     );
+    orbit.addEventListener("change", () => {
+      if (manualOrbitInteraction) setCameraResetVisible(true);
+    });
     orbit.addEventListener(
       "end",
       () => {
         orbitDragging = false;
+        manualOrbitInteraction = false;
         orbitDampingFrames = 24;
       }
     );
@@ -2694,13 +2719,31 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     }
     window.dispatchEvent(new CustomEvent("simulator:remote-positions", { detail: { drivers: mapDrivers } }));
   }
+  function setCameraResetVisible(visible) {
+    if (resetCameraButton) resetCameraButton.hidden = !visible;
+  }
   function resetCameraBehindCar() {
     const off = initialOffset.clone().applyAxisAngle(UP, carHeading);
     orbit.target.set(carPos.x, initialTarget.y, carPos.z);
     camera.position.copy(orbit.target).add(off);
     camera.up.set(0, 1, 0);
     orbit.update();
+    setCameraResetVisible(false);
   }
+  function resetCameraView() {
+    manualOrbitInteraction = false;
+    if (cockpit?.active) setCockpit(false, true);
+    if (!orbit || !camera) return;
+    camera.up.set(0, 1, 0);
+    orbit.autoRotate = false;
+    autoButton.classList.remove("active");
+    autoButton.textContent = "Auto rotate";
+    resetCameraBehindCar();
+    setChase(true);
+    orbit.update();
+    setCameraResetVisible(false);
+  }
+  resetCameraButton?.addEventListener("click", resetCameraView);
   function setChase(on) {
     chaseCam = on;
     const btn = document.getElementById("chaseCam");
@@ -3263,7 +3306,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       && !multiplayerRaceStarted;
   }
   function toggleLocalMultiplayerReady() {
-    if (!mpClient?.room || currentExperience !== "multiplayer" || mpClient.sessionStarted
+    if (!mpClient?.room || currentExperience !== "multiplayer" || !mpClient.gameStarted || mpClient.sessionStarted
       || multiplayerCountdownActive || multiplayerRaceStarted || multiplayerRaceFinished) return false;
     if (!engineRunning || engineStarting || engineStalled) {
       if (driveMsg) {
@@ -4083,7 +4126,7 @@ deg)`;
       const selfColor = /^#[0-9a-f]{6}$/i.test(selfProfile.color || "") ? selfProfile.color : "#ff4d5e";
       rows.push(`<div class="mp-roster-item"><span class="mp-roster-driver"><i class="mp-driver-swatch" style="--driver-color:${selfColor}"></i><span><strong>${escapeMpText(selfProfile.name || "You")}
 </strong><br><small>${selfRole} · ${selfProfile.modelId === "porsche992" ? "Porsche 992 GT3 R" : "LaFerrari"}
-</small></span></span><small>${selfProfile.ready === true ? "READY" : "NOT READY"}</small></div>`);
+</small></span></span><small>${mpClient.gameStarted ? (selfProfile.ready === true ? "READY" : "NOT READY") : "CONNECTED"}</small></div>`);
     }
     for (const [userId, profile] of Object.entries(profiles)) {
       if (userId === mpClient.userId) continue;
@@ -4091,7 +4134,7 @@ deg)`;
       const driverColor = /^#[0-9a-f]{6}$/i.test(profile.color || "") ? profile.color : "#32d5ff";
       rows.push(`<div class="mp-roster-item"><span class="mp-roster-driver"><i class="mp-driver-swatch" style="--driver-color:${driverColor}"></i><span><strong>${escapeMpText(profile.name || "Driver")}
 </strong><br><small>${isHostProfile ? "HOST" : "DRIVER"} · ${profile.modelId === "porsche992" ? "Porsche 992 GT3 R" : "LaFerrari"}
-</small></span></span><small>${profile.ready === true ? "READY" : "NOT READY"}</small></div>`);
+</small></span></span><small>${mpClient.gameStarted ? (profile.ready === true ? "READY" : "NOT READY") : "CONNECTED"}</small></div>`);
     }
     const markup = rows.length ? rows.join("") : '<div class="mp-roster-empty">No other drivers connected.</div>';
     if (markup !== lastMultiplayerRosterMarkup) {
@@ -4124,18 +4167,31 @@ deg)`;
       mpStats.textContent = `${s.peerCount} other driver${s.peerCount === 1 ? "" : "s"} connected · ${ping}${s.peerCount ? ` · ${directLinks} direct link${directLinks === 1 ? "" : "s"}` : ""}`;
     }
     if (mpPlayerCount) mpPlayerCount.textContent = `${playerCount} / 4`;
+    const gameStarted = Boolean(mpClient?.gameStarted);
+    const isRoomHost = Boolean(mpClient?.isHost);
+    const canHostStart = Boolean(mpClient?.canStartGame?.());
+    if (mpStartGameButton) {
+      mpStartGameButton.hidden = !mpClient?.room || !isRoomHost || gameStarted;
+      mpStartGameButton.disabled = !canHostStart;
+      mpStartGameButton.textContent = canHostStart ? "START GAME" : "WAITING FOR DRIVERS";
+    }
     if (mpReadyButton) {
       const localReady = Boolean(mpClient?.localReady);
-      mpReadyButton.disabled = !mpClient?.room || Boolean(mpClient?.sessionStarted) || !engineRunning || engineStarting || engineStalled;
+      mpReadyButton.hidden = !gameStarted;
+      mpReadyButton.disabled = !gameStarted || !mpClient?.room || Boolean(mpClient?.sessionStarted) || !engineRunning || engineStarting || engineStalled;
       mpReadyButton.textContent = mpClient?.sessionStarted ? "RACE STARTING" : localReady ? "READY ✓ · CANCEL" : "READY";
       mpReadyButton.classList.toggle("is-ready", localReady);
       mpReadyButton.setAttribute("aria-pressed", String(localReady));
     }
     if (mpLobbyReady) {
       if (!mpClient?.room) mpLobbyReady.textContent = "Connecting to the room…";
+      else if (!gameStarted && isRoomHost && playerCount < 2) mpLobbyReady.textContent = `Room is open. Share the code and wait for drivers to join (${playerCount}/4 connected).`;
+      else if (!gameStarted && isRoomHost && !canHostStart) mpLobbyReady.textContent = `${playerCount} drivers connected. Waiting for everyone to finish loading and receive a starting position.`;
+      else if (!gameStarted && isRoomHost) mpLobbyReady.textContent = `${playerCount} drivers are ready in the lobby. Start the game when everyone is connected.`;
+      else if (!gameStarted) mpLobbyReady.textContent = "You are connected. Wait for the host to press Start Game.";
       else if (mpClient?.sessionStarted) mpLobbyReady.textContent = "All drivers are ready. The red → yellow → green start sequence is running.";
       else if (playerCount < 2) mpLobbyReady.textContent = `Ready ${readyCount}/${playerCount}. Waiting for at least one more driver. A race needs 2–4 players.`;
-      else if (mpClient?.localReady) mpLobbyReady.textContent = `${readyCount} of ${playerCount} drivers ready. Your engine can run, but your car stays locked until green.`;
+      else if (mpClient?.localReady) mpLobbyReady.textContent = `${readyCount} of ${playerCount} drivers ready. Your car stays locked until green.`;
       else mpLobbyReady.textContent = `Ready ${readyCount}/${playerCount}. Start your engine before pressing Ready. Cars cannot move until the green light.`;
     }
     if (multiplayerToggle) multiplayerToggle.textContent = s.peerCount ? `Online ${playerCount}` : "Multiplayer";
@@ -4328,6 +4384,7 @@ deg)`;
       spawn: generatedMap.spawn,
       corners: generatedMap.corners,
       start: generatedMap.start,
+      startFinishS: generatedMap.startLineDistance,
       closed: true
     });
     soloRaceGeometry = raceTrackGeometry;
@@ -5058,9 +5115,25 @@ deg)`;
     raceProgressDistance = 0;
     racePosition = 1;
     racePositionsByUser = new Map();
+    raceParticipantSnapshots = new Map();
+    const profiles = mpClient?.getProfiles?.() || {};
+    raceParticipantIds = [...new Set([...Object.keys(profiles), mpClient?.userId].filter(Boolean))];
+    for (const [userId, profile] of Object.entries(profiles)) {
+      raceParticipantSnapshots.set(userId, { ...profile });
+    }
+    if (mpClient?.userId && !raceParticipantSnapshots.has(mpClient.userId)) {
+      raceParticipantSnapshots.set(mpClient.userId, { name: "You", modelId: activeModelId || "laferrari", spawnSlot: multiplayerSpawnSlot });
+    }
+    raceDriverCount = Math.max(1, raceParticipantIds.length, Number(mpClient?.getStats?.().playerCount) || 1);
+    multiplayerRaceResultsComplete = false;
+    multiplayerRaceStartAtPerf = multiplayerCountdownStartedAt + 2000;
+    if (mpRaceResultsOverlay) mpRaceResultsOverlay.hidden = true;
+    if (mpRaceResultsButton) {
+      mpRaceResultsButton.hidden = true;
+      mpRaceResultsButton.setAttribute("aria-expanded", "false");
+    }
     lastRaceStandingsAt = 0;
     lastRaceProgressAt = 0;
-    raceDriverCount = Math.max(1, Object.keys(mpClient?.getProfiles?.() || {}).length);
     raceProgressTracker = raceTrackingActive
       ? createRaceProgressTracker(raceTrackGeometry, { x: carPos.x, z: carPos.z }, performance.now())
       : null;
@@ -5074,7 +5147,16 @@ deg)`;
     racePosition = 1;
     raceDriverCount = 1;
     racePositionsByUser.clear();
+    raceParticipantIds = [];
+    raceParticipantSnapshots.clear();
+    multiplayerRaceResultsComplete = false;
+    multiplayerRaceStartAtPerf = 0;
     if (raceLapPanel) raceLapPanel.hidden = true;
+    if (mpRaceResultsOverlay) mpRaceResultsOverlay.hidden = true;
+    if (mpRaceResultsButton) {
+      mpRaceResultsButton.hidden = true;
+      mpRaceResultsButton.setAttribute("aria-expanded", "false");
+    }
     updateRacePositionHUD();
   }
   function updateLocalRaceProgress(now) {
@@ -5085,15 +5167,18 @@ deg)`;
       z: carPos.z,
       speed: vehicleSpeed
     }, now);
-    const finishDistance = Math.max(1, Number(raceTrackGeometry.length) || 1) * multiplayerRaceLapCount;
-    if (!multiplayerRaceFinished && raceProgressDistance >= finishDistance) {
+    const trackLength = Math.max(1, Number(raceTrackGeometry.length) || 1);
+    const progressFromStartFinish = (Number(raceProgressTracker.startProgressM) || 0) + raceProgressDistance;
+    const finishDistance = trackLength * multiplayerRaceLapCount;
+    if (!multiplayerRaceFinished && progressFromStartFinish >= finishDistance) {
       multiplayerRaceFinished = true;
+      const finishTimeMs = Math.max(0, now - (multiplayerRaceStartAtPerf || now));
       vehicleSpeed = 0;
       throttleTarget = 0;
       releaseDriveInputs();
-      mpClient?.setRaceFinished?.(true);
+      mpClient?.setRaceFinished?.(true, finishTimeMs);
       if (driveMsg) {
-        driveMsg.textContent = `FINISHED · ${multiplayerRaceLapCount} LAPS COMPLETE`;
+        driveMsg.textContent = `FINISHED · ${formatRaceTime(finishTimeMs)}`;
         driveMsg.className = "drive-msg show warn";
       }
     }
@@ -5108,16 +5193,37 @@ deg)`;
     const profile = mpClient?.getProfiles?.()?.[mpClient?.userId] || {};
     if (racePositionPanel) racePositionPanel.style.setProperty("--race-player-color", profile.color || "#ff4d5e");
   }
+  function rememberMultiplayerRaceProfiles(profiles = {}) {
+    if (!raceTrackingActive || !profiles || typeof profiles !== "object") return;
+    for (const [userId, profile] of Object.entries(profiles)) {
+      const previousSnapshot = raceParticipantSnapshots.get(userId);
+      if (!previousSnapshot) raceParticipantIds.push(userId);
+      // Preserve the latest replicated profile immediately when it arrives,
+      // including an immutable finish time before a peer can disconnect.
+      raceParticipantSnapshots.set(userId, { ...(previousSnapshot || {}), ...profile });
+    }
+    raceParticipantIds = [...new Set(raceParticipantIds)];
+  }
   function updateRaceStandings(now, remoteStates = []) {
     if (!raceTrackingActive || !mpClient?.room || !mpClient.worldReady || now - lastRaceStandingsAt < 100) return;
     lastRaceStandingsAt = now;
     const profiles = mpClient.getProfiles?.() || {};
+    // Profiles replicate independently of vehicle snapshots. Include any
+    // roster entries that arrived just after the green-light frame.
+    rememberMultiplayerRaceProfiles(profiles);
     const remoteByUser = new Map((remoteStates || []).filter(item => item?.userId && item.state).map(item => [item.userId, item]));
     const participants = [];
     const selfId = mpClient.userId;
+    const ownProfile = profiles[selfId] || {};
+    const localProgress = (Number(raceProgressTracker?.startProgressM) || 0) + raceProgressDistance;
     if (selfId) {
-      const ownProfile = profiles[selfId] || {};
-      participants.push({ id: selfId, progress: raceProgressDistance, slot: Number.isInteger(ownProfile.spawnSlot) ? ownProfile.spawnSlot : 0 });
+      participants.push({
+        id: selfId,
+        progress: localProgress,
+        slot: Number.isInteger(ownProfile.spawnSlot) ? ownProfile.spawnSlot : 0,
+        finished: ownProfile.finished === true,
+        finishTimeMs: ownProfile.finishTimeMs
+      });
     }
     for (const [userId, profile] of Object.entries(profiles)) {
       if (userId === selfId) continue;
@@ -5125,7 +5231,22 @@ deg)`;
       participants.push({
         id: userId,
         progress: Number(remote?.state?.raceProgress) || 0,
-        slot: Number.isInteger(profile?.spawnSlot) ? profile.spawnSlot : 99
+        slot: Number.isInteger(profile?.spawnSlot) ? profile.spawnSlot : 99,
+        finished: profile?.finished === true,
+        finishTimeMs: profile?.finishTimeMs
+      });
+    }
+    const departedUsers = mpClient.getDepartedUsers?.() || new Set();
+    for (const userId of raceParticipantIds) {
+      if (userId === selfId || profiles[userId] || !departedUsers.has(userId)) continue;
+      const snapshot = raceParticipantSnapshots.get(userId) || {};
+      participants.push({
+        id: userId,
+        progress: -1e9,
+        slot: Number.isInteger(snapshot.spawnSlot) ? snapshot.spawnSlot : 99,
+        finished: false,
+        finishTimeMs: null,
+        dnf: true
       });
     }
     if (!participants.length && selfId) participants.push({ id: selfId, progress: raceProgressDistance, slot: 0 });
@@ -5135,6 +5256,50 @@ deg)`;
     raceDriverCount = Math.max(1, ranked.length);
     updateRacePositionHUD();
     updateRaceLapHUD();
+    maybeShowMultiplayerRaceResults(profiles);
+  }
+  function maybeShowMultiplayerRaceResults(profiles = mpClient?.getProfiles?.() || {}) {
+    if (multiplayerRaceResultsComplete || !mpClient?.room || !raceParticipantIds.length) return false;
+    const stats = mpClient.getStats?.() || {};
+    if (raceParticipantIds.length < Math.max(1, Number(stats.playerCount) || 1)) return false;
+    const departed = mpClient.getDepartedUsers?.() || new Set();
+    if (!areMultiplayerRaceResultsComplete(raceParticipantIds, profiles, departed)) return false;
+    const results = buildMultiplayerRaceResults(raceParticipantIds, profiles, departed, raceParticipantSnapshots);
+    renderMultiplayerRaceResults(results);
+    multiplayerRaceResultsComplete = true;
+    if (mpRaceResultsButton) {
+      mpRaceResultsButton.hidden = false;
+      mpRaceResultsButton.setAttribute("aria-expanded", "true");
+    }
+    if (mpRaceResultsOverlay) mpRaceResultsOverlay.hidden = false;
+    return true;
+  }
+  function renderMultiplayerRaceResults(results) {
+    if (!mpRaceResultsRows) return;
+    mpRaceResultsRows.replaceChildren();
+    const finishers = results.filter(entry => entry.finished);
+    const dnfCount = results.length - finishers.length;
+    if (mpRaceResultsTitle) mpRaceResultsTitle.textContent = finishers.length ? `${ordinalRacePosition(1)} · ${finishers[0].name}` : "RACE COMPLETE";
+    if (mpRaceResultsSubtitle) {
+      mpRaceResultsSubtitle.textContent = `${multiplayerRaceLapCount} LAP${multiplayerRaceLapCount === 1 ? "" : "S"} · ${finishers.length} FINISHED${dnfCount ? ` · ${dnfCount} DNF` : ""}`;
+    }
+    for (const entry of results) {
+      const row = document.createElement("tr");
+      const place = document.createElement("td");
+      const driver = document.createElement("td");
+      const car = document.createElement("td");
+      const time = document.createElement("td");
+      const state = document.createElement("td");
+      place.textContent = entry.position ? ordinalRacePosition(entry.position) : "—";
+      driver.textContent = entry.name;
+      driver.style.setProperty("--result-player-color", entry.color);
+      car.textContent = entry.modelId === "porsche992" ? "Porsche 911 GT3 R" : "Ferrari LaFerrari";
+      time.textContent = entry.finished ? formatRaceTime(entry.finishTimeMs) : "—";
+      state.textContent = entry.status;
+      state.className = entry.finished ? "race-result-finished" : "race-result-dnf";
+      row.append(place, driver, car, time, state);
+      mpRaceResultsRows.append(row);
+    }
   }
   function setRaceStartPhase(phase) {
     if (!phase || !raceSignal) return;
@@ -5203,6 +5368,36 @@ deg)`;
       if (raceLapPanel) raceLapPanel.hidden = !raceTrackingActive;
     }
   }
+  function enterMultiplayerGrid() {
+    if (currentExperience !== "multiplayer" || !mpClient?.room || !mpClient.gameStarted) return false;
+    if (!multiplayerGridPrepared) {
+      multiplayerGridStartPending = true;
+      return false;
+    }
+    if (appShell.classList.contains("mp-grid-prestart") || appShell.classList.contains("mp-grid-race-started")) return true;
+    multiplayerGridStartPending = false;
+    mpClient.setWorldReady(true);
+    appShell.classList.remove("mp-lobby-active");
+    appShell.classList.add("mp-grid-active", "mp-grid-prestart");
+    appShell.classList.remove("dock-collapsed", "mp-grid-race-started");
+    openMultiplayerPanel(false);
+    setMultiplayerView("lobby");
+    if (mpStartGameButton) mpStartGameButton.hidden = true;
+    if (mpReadyButton) {
+      mpReadyButton.hidden = false;
+      mpReadyButton.disabled = true;
+    }
+    if (mpLobbyKicker) mpLobbyKicker.textContent = "RACE GRID";
+    if (mpLobbyTitle) mpLobbyTitle.textContent = "Prepare your car.";
+    if (mpLobbySubtitle) mpLobbySubtitle.textContent = "Start your engine, then press Ready when you are set. Cars stay locked until green.";
+    if (raceLapTotal) raceLapTotal.textContent = String(multiplayerRaceLapCount);
+    renderMultiplayerStats();
+    renderMultiplayerRoster();
+    renderControlUI();
+    renderMultiplayerStatus("Game started by the host. Start your engine and get ready on the grid.");
+    requestAnimationFrame(() => resize());
+    return true;
+  }
   async function beginMultiplayerCountdown(config = {}) {
     if (currentExperience !== "multiplayer" || !mpClient?.room || multiplayerCountdownActive || multiplayerRaceStarted) return;
     multiplayerStartInProgress = true;
@@ -5213,7 +5408,11 @@ deg)`;
       multiplayerRaceStarted = false;
       multiplayerCountdownActive = true;
       multiplayerCountdownPhase = "";
-      const scheduledStartAt = Number(config.startAt);
+      const hostScheduledStartAt = Number(config.startAt);
+      const mappedStartAt = Number.isFinite(hostScheduledStartAt)
+        ? mpClient?.getLocalTimeForHostTimestamp?.(hostScheduledStartAt)
+        : Date.now();
+      const scheduledStartAt = Number.isFinite(mappedStartAt) ? mappedStartAt : hostScheduledStartAt;
       const startDelay = Number.isFinite(scheduledStartAt) ? Math.max(0, Math.min(5000, scheduledStartAt - Date.now())) : 0;
       multiplayerCountdownStartedAt = performance.now() + startDelay;
       if (mpReadyButton) {
@@ -5241,7 +5440,8 @@ deg)`;
   function updateRaceLapHUD() {
     if (!raceLapPanel || !raceTrackGeometry || !mpClient?.room) return;
     const trackLength = Math.max(1, Number(raceTrackGeometry.length) || 1);
-    const completedLaps = Math.max(0, Math.floor(Math.max(0, raceProgressDistance) / trackLength));
+    const startFinishProgress = (Number(raceProgressTracker?.startProgressM) || 0) + raceProgressDistance;
+    const completedLaps = clamp(Math.floor(Math.max(0, startFinishProgress) / trackLength), 0, multiplayerRaceLapCount);
     const currentLap = Math.min(multiplayerRaceLapCount, completedLaps + 1);
     if (raceLapNumber) raceLapNumber.textContent = String(currentLap);
     if (raceLapTotal) raceLapTotal.textContent = String(multiplayerRaceLapCount);
@@ -5295,6 +5495,8 @@ deg)`;
       setMultiplayerWorldRole("join");
       renderMultiplayerStatus("Connecting to the room. The host's track will load automatically.");
     }
+    multiplayerGridPrepared = false;
+    multiplayerGridStartPending = false;
     const createButton = document.getElementById("mpCreateRoom");
     const joinButton = document.getElementById("mpJoinRoom");
     if (createButton) createButton.disabled = true;
@@ -5310,8 +5512,11 @@ deg)`;
           onStats: renderMultiplayerStats,
           onProfiles: (profiles, selfId) => {
             syncRemoteProfiles(profiles, selfId);
+            rememberMultiplayerRaceProfiles(profiles);
             renderMultiplayerStats();
           },
+          onGameStart: () => { enterMultiplayerGrid(); },
+          onGameAlreadyStarted: () => renderMultiplayerStatus("This room has already started. Please join a new room."),
           onCountdown: (config) => { void beginMultiplayerCountdown(config); }
         });
       }
@@ -5368,30 +5573,35 @@ deg)`;
       raceTrackingActive = false;
       if (raceLapPanel) raceLapPanel.hidden = true;
       if (raceStartOverlay) raceStartOverlay.hidden = true;
-      // Each driver now enters a compact pre-start state: only the clutch and
-      // engine/Ready action remain visible until the synchronized green light.
-      mpClient.setWorldReady(true);
-      appShell.classList.remove("mp-lobby-active");
-      appShell.classList.add("mp-grid-active", "mp-grid-prestart");
-      appShell.classList.remove("dock-collapsed", "mp-grid-race-started");
-      openMultiplayerPanel(false);
+      // Joining the room is a distinct lobby phase. The host must explicitly
+      // start the game; only then do all drivers enter the compact race grid.
+      mpClient.setWorldReady(false);
+      appShell.classList.remove("mp-grid-active", "mp-grid-prestart", "mp-grid-race-started");
+      appShell.classList.add("mp-lobby-active");
+      appShell.classList.remove("dock-collapsed");
+      openMultiplayerPanel(true);
       setMultiplayerView("lobby");
+      if (mpStartGameButton) mpStartGameButton.hidden = !isHost;
       if (mpReadyButton) {
-        mpReadyButton.hidden = false;
+        mpReadyButton.hidden = true;
         mpReadyButton.disabled = true;
       }
-      if (mpLobbyKicker) mpLobbyKicker.textContent = "RACE GRID";
-      if (mpLobbyTitle) mpLobbyTitle.textContent = "Prepare your car.";
-      if (mpLobbySubtitle) mpLobbySubtitle.textContent = "Start your engine, then press Ready when you are set. Cars stay locked until green.";
+      if (mpLobbyKicker) mpLobbyKicker.textContent = isHost ? "HOST LOBBY" : "ROOM LOBBY";
+      if (mpLobbyTitle) mpLobbyTitle.textContent = isHost ? "Your room is open." : "You joined the room.";
+      if (mpLobbySubtitle) mpLobbySubtitle.textContent = isHost
+        ? "Share the room code. Start Game becomes available after every driver has loaded and spawned."
+        : "Wait for the host to start the game. Your car will move to the starting grid after the host begins.";
       if (mpRaceConfigLine) mpRaceConfigLine.textContent = `Generated circuit · ${activeWorldConfig.lengthKm} km · ${multiplayerRaceLapCount} lap${multiplayerRaceLapCount === 1 ? "" : "s"}`;
       if (raceLapTotal) raceLapTotal.textContent = String(multiplayerRaceLapCount);
+      multiplayerGridPrepared = true;
       renderMultiplayerStats();
       renderMultiplayerRoster();
       renderControlUI();
       const worldLabel = `Generated circuit · ${activeWorldConfig.lengthKm} km · ${multiplayerRaceLapCount} lap${multiplayerRaceLapCount === 1 ? "" : "s"}`;
       renderMultiplayerStatus(isHost
-        ? `Room ${connected.code} created · ${worldLabel}. Start your engine and wait for every driver to be ready.`
-        : `Joined room ${connected.code} · ${worldLabel}. Start your engine and press Ready when set.`);
+        ? `Room ${connected.code} created · ${worldLabel}. Share the code and press Start Game when all drivers are ready.`
+        : `Joined room ${connected.code} · ${worldLabel}. Waiting for the host to start the game.`);
+      if (mpClient.gameStarted || multiplayerGridStartPending) enterMultiplayerGrid();
     } catch (error) {
       if (currentExperience !== "multiplayer") return;
       console.error("Multiplayer setup failed:", error);
@@ -5444,9 +5654,27 @@ deg)`;
   });
   document.getElementById("mpCreateRoom")?.addEventListener("click", () => startMultiplayer(true));
   document.getElementById("mpJoinRoom")?.addEventListener("click", () => startMultiplayer(false));
+  mpStartGameButton?.addEventListener("click", () => {
+    if (!mpClient?.isHost || !mpClient.room || !multiplayerGridPrepared) return;
+    if (!mpClient.startGame()) {
+      renderMultiplayerStats();
+      return;
+    }
+    renderMultiplayerStats();
+    renderMultiplayerRoster();
+  });
   mpReadyButton?.addEventListener("click", () => {
     toggleLocalMultiplayerReady();
     renderControlUI();
+  });
+  mpRaceResultsButton?.addEventListener("click", () => {
+    if (!multiplayerRaceResultsComplete || !mpRaceResultsOverlay) return;
+    mpRaceResultsOverlay.hidden = false;
+    mpRaceResultsButton.setAttribute("aria-expanded", "true");
+  });
+  mpRaceResultsClose?.addEventListener("click", () => {
+    if (mpRaceResultsOverlay) mpRaceResultsOverlay.hidden = true;
+    mpRaceResultsButton?.setAttribute("aria-expanded", "false");
   });
   document.getElementById("mpLeaveRoom")?.addEventListener(
     "click",
@@ -5454,6 +5682,8 @@ deg)`;
       multiplayerStartInProgress = false;
       stopMultiplayerRaceTracking();
       multiplayerGridLocked = false;
+      multiplayerGridPrepared = false;
+      multiplayerGridStartPending = false;
       multiplayerCountdownActive = false;
       multiplayerRaceStarted = false;
       multiplayerRaceFinished = false;
@@ -6898,7 +7128,9 @@ deg)`;
           rpm: engineRPM,
           engineRunning,
           damage: vehicleDamage,
-          raceProgress: raceTrackingActive ? raceProgressDistance : 0
+          raceProgress: raceTrackingActive
+            ? (Number(raceProgressTracker?.startProgressM) || 0) + raceProgressDistance
+            : 0
         }
       );
       updateRemoteCars(multiplayerRemoteStates);
@@ -6971,8 +7203,9 @@ deg)`;
   accelerator.addEventListener(
     "pointerdown",
     (event) => {
-      if (event.pointerType === "touch" || event.pointerType === "mouse" && event.button !== 0) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
       event.preventDefault();
+      try { accelerator.setPointerCapture(event.pointerId); } catch (_) { /* Capture is best-effort. */ }
       acceleratorPointers.add(event.pointerId);
       syncPedalTargets();
     }
@@ -6981,8 +7214,9 @@ deg)`;
   brakePedal.addEventListener(
     "pointerdown",
     (event) => {
-      if (event.pointerType === "touch" || event.pointerType === "mouse" && event.button !== 0) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
       event.preventDefault();
+      try { brakePedal.setPointerCapture(event.pointerId); } catch (_) { /* Capture is best-effort. */ }
       brakePointers.add(event.pointerId);
       syncPedalTargets();
     }
@@ -7115,6 +7349,7 @@ deg)`;
       if (!orbit) return;
       orbit.rotateLeft(Math.PI / 4);
       orbit.update();
+      setCameraResetVisible(true);
     }
   );
   document.getElementById("rotateRight").addEventListener(
@@ -7123,6 +7358,7 @@ deg)`;
       if (!orbit) return;
       orbit.rotateLeft(-Math.PI / 4);
       orbit.update();
+      setCameraResetVisible(true);
     }
   );
   document.getElementById("zoomIn").addEventListener(
@@ -7131,6 +7367,7 @@ deg)`;
       if (!orbit) return;
       orbit.dollyIn(1.18);
       orbit.update();
+      setCameraResetVisible(true);
     }
   );
   document.getElementById("zoomOut").addEventListener(
@@ -7139,6 +7376,7 @@ deg)`;
       if (!orbit) return;
       orbit.dollyOut(1.18);
       orbit.update();
+      setCameraResetVisible(true);
     }
   );
   document.getElementById("topView").addEventListener(
@@ -7151,20 +7389,12 @@ deg)`;
       camera.up.set(0, 0, -1);
       camera.lookAt(orbit.target);
       orbit.update();
+      setCameraResetVisible(true);
     }
   );
   document.getElementById("resetView").addEventListener(
     "click",
-    () => {
-      if (!orbit || !camera) return;
-      camera.up.set(0, 1, 0);
-      resetCameraBehindCar();
-      setChase(true);
-      orbit.autoRotate = false;
-      autoButton.classList.remove("active");
-      autoButton.textContent = "Auto rotate";
-      orbit.update();
-    }
+    () => resetCameraView()
   );
   autoButton.addEventListener(
     "click",
@@ -7173,6 +7403,7 @@ deg)`;
       orbit.autoRotate = !orbit.autoRotate;
       autoButton.classList.toggle("active", orbit.autoRotate);
       autoButton.textContent = orbit.autoRotate ? "Stop rotation" : "Auto rotate";
+      setCameraResetVisible(true);
     }
   );
   document.getElementById("fullscreen").addEventListener(
@@ -7221,6 +7452,11 @@ deg)`;
     const prevent = () => {
       if (e.cancelable) e.preventDefault();
     };
+    if (e.code === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      prevent();
+      resetCameraView();
+      return;
+    }
     if (action("resetCar")) {
       prevent();
       resetCar();

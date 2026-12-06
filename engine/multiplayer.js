@@ -140,10 +140,15 @@ class MultiplayerClient {
     this.worldReady = false;
     this.hostUserId = "";
     this.localReady = false;
+    this.gameStarted = false;
     this.sessionStarted = false;
     this.raceCountdownSent = false;
     this.snapshotQueues = /* @__PURE__ */ new Map();
     this.peerPings = /* @__PURE__ */ new Map();
+    this.peerClockOffsets = /* @__PURE__ */ new Map();
+    this.peerClockSamples = /* @__PURE__ */ new Map();
+    this.peerUsers = /* @__PURE__ */ new Map();
+    this.departedUsers = /* @__PURE__ */ new Set();
     this.pendingPings = /* @__PURE__ */ new Map();
     this.localSeq = 0;
     this.lastSnapshotSend = 0;
@@ -176,9 +181,14 @@ class MultiplayerClient {
     this.worldConfigPending = null;
     this.hostUserId = "";
     this.localReady = false;
+    this.gameStarted = false;
     this.sessionStarted = false;
     this.raceCountdownSent = false;
     this.spawnSlots.clear();
+    this.peerClockOffsets.clear();
+    this.peerClockSamples.clear();
+    this.peerUsers.clear();
+    this.departedUsers.clear();
     this.spawnSlot = -1;
     this.spawnSlotPending = null;
     this.worldConfig = this.isHost ? normalizeWorldConfig({ ...worldConfig, laps: lapCount }) : null;
@@ -204,7 +214,12 @@ class MultiplayerClient {
     this.controlAction = this.room.makeAction("room-control");
     this._unsubs.push(this.controlAction.onMessage((message, context) => {
       if (!message || !context?.peerId) return;
+      if (context.userId) this.peerUsers.set(context.peerId, context.userId);
       if (message.kind === "spawn-request" && this.isHost) {
+        if (this.gameStarted) {
+          this.controlAction.send({ kind: "spawn-denied", reason: "This game has already started. Join the next room instead." }, { target: context.peerId }).catch(() => {});
+          return;
+        }
         const requestingUserId = context.userId;
         if (!requestingUserId || requestingUserId === this.userId) return;
         let slot = this.spawnSlots.get(requestingUserId);
@@ -220,6 +235,7 @@ class MultiplayerClient {
         this.controlAction.send({ kind: "spawn-assigned", slot }, { target: context.peerId }).catch((error) => {
           this.emitStatus(`Could not assign a starting position: ${error?.message || "connection interrupted"}`);
         });
+        this.emitStats();
         return;
       }
       if (message.kind === "spawn-assigned" && !this.isHost && context.userId === this.hostUserId) {
@@ -245,6 +261,19 @@ class MultiplayerClient {
         }
         return;
       }
+      if (message.kind === "game-start" && !this.isHost && context.userId === this.hostUserId) {
+        if (this.gameStarted) return;
+        this.gameStarted = true;
+        const startAt = Number(message.startAt);
+        this.callbacks.onGameStart?.({ startAt: Number.isFinite(startAt) ? startAt : Date.now() });
+        this.emitStatus("The host started the game. Prepare your car on the starting grid.");
+        return;
+      }
+      if (message.kind === "game-in-progress" && !this.isHost && context.userId === this.hostUserId) {
+        this.emitStatus("This game has already started. Join the next room instead.");
+        this.callbacks.onGameAlreadyStarted?.();
+        return;
+      }
       if (message.kind === "race-countdown" && !this.isHost && context.userId === this.hostUserId) {
         const laps = Number(message.laps);
         if (!Number.isInteger(laps) || laps < 1 || laps > 20 || this.sessionStarted) return;
@@ -261,6 +290,7 @@ class MultiplayerClient {
     }));
     this._unsubs.push(this.worldAction.onMessage((message, context) => {
       if (!message || !context?.peerId) return;
+      if (context.userId) this.peerUsers.set(context.peerId, context.userId);
       if (message.kind === "request-config" && message.protocol === WORLD_PROTOCOL && this.isHost) {
         this.sendWorldConfig(context.peerId);
         return;
@@ -279,6 +309,7 @@ class MultiplayerClient {
       if (!this.worldReady) return;
       const snapshot = normalizeSnapshot(raw);
       if (!snapshot || !context?.peerId || context.userId === this.userId) return;
+      if (context.userId) this.peerUsers.set(context.peerId, context.userId);
       let queue = this.snapshotQueues.get(context.peerId);
       if (!queue) {
         queue = { userId: context.userId, items: [] };
@@ -292,14 +323,37 @@ class MultiplayerClient {
     }));
     this._unsubs.push(this.pingAction.onMessage((message, context) => {
       if (!message || !context?.peerId) return;
+      if (context.userId) this.peerUsers.set(context.peerId, context.userId);
       if (message.kind === "ping" && typeof message.id === "string") {
-        this.pingAction.send({ kind: "pong", id: message.id }, { target: context.peerId }).catch(() => {
-        });
+        const receivedAt = Date.now();
+        const sentAt = Date.now();
+        this.pingAction.send({
+          kind: "pong",
+          id: message.id,
+          t0: finite(message.t0) ? message.t0 : null,
+          t1: receivedAt,
+          t2: sentAt
+        }, { target: context.peerId }).catch(() => {});
       } else if (message.kind === "pong" && typeof message.id === "string") {
         const pending = this.pendingPings.get(message.id);
         if (!pending) return;
         this.pendingPings.delete(message.id);
-        const rtt = Math.max(0, performance.now() - pending.at);
+        const t3 = Date.now();
+        const t0 = finite(message.t0) ? Number(message.t0) : pending.sentAt;
+        const t1 = Number(message.t1);
+        const t2 = Number(message.t2);
+        let rtt = Math.max(0, performance.now() - pending.at);
+        if ([t0, t1, t2].every(Number.isFinite)) {
+          rtt = Math.max(0, (t3 - t0) - (t2 - t1));
+          const offsetMs = ((t1 - t0) + (t2 - t3)) / 2;
+          const samples = this.peerClockSamples.get(context.peerId) || [];
+          samples.push({ offsetMs, rtt });
+          if (samples.length > 8) samples.shift();
+          this.peerClockSamples.set(context.peerId, samples);
+          // Use the least-delayed sample to reduce skew from asymmetric jitter.
+          const best = [...samples].sort((a, b) => a.rtt - b.rtt)[0];
+          if (best && Number.isFinite(best.offsetMs)) this.peerClockOffsets.set(context.peerId, best.offsetMs);
+        }
         const previous = this.peerPings.get(context.peerId) || [];
         previous.push(rtt);
         if (previous.length > 5) previous.shift();
@@ -321,7 +375,8 @@ class MultiplayerClient {
       modelId: "laferrari",
       color: "#e34b4b",
       ready: false,
-      finished: false
+      finished: false,
+      finishTimeMs: null
     }, {
       maxBytes: 512,
       validate: (value) => value && typeof value.name === "string" && value.name.length <= 22
@@ -330,6 +385,7 @@ class MultiplayerClient {
         && (value.spawnSlot === undefined || Number.isInteger(value.spawnSlot) && value.spawnSlot >= 0 && value.spawnSlot <= 3)
         && (value.ready === undefined || typeof value.ready === "boolean")
         && (value.finished === undefined || typeof value.finished === "boolean")
+        && (value.finishTimeMs === undefined || value.finishTimeMs === null || finite(value.finishTimeMs) && value.finishTimeMs >= 0 && value.finishTimeMs <= 86400000)
     });
     this._unsubs.push(this.profileState.onChange(() => {
       this.emitProfiles();
@@ -341,12 +397,17 @@ class MultiplayerClient {
       modelId: modelId === "porsche992" ? "porsche992" : "laferrari",
       color: this.colorFor(this.userId),
       ready: false,
-      finished: false
+      finished: false,
+      finishTimeMs: null
     });
-    this._unsubs.push(this.room.onPeerJoin(({ peerId }) => {
+    this._unsubs.push(this.room.onPeerJoin(({ peerId, userId } = {}) => {
+      if (peerId && userId) this.peerUsers.set(peerId, userId);
       this.emitStats();
       if (this.isHost && peerId) {
         this.sendWorldConfig(peerId);
+        if (this.gameStarted) {
+          this.controlAction?.send({ kind: "game-in-progress" }, { target: peerId }).catch(() => {});
+        }
         if (this.sessionStarted) {
           this.controlAction?.send({ kind: "race-in-progress" }, { target: peerId }).catch(() => {});
         }
@@ -359,17 +420,26 @@ class MultiplayerClient {
       }
       this.emitStats();
     }));
-    this._unsubs.push(this.room.onUserJoin(() => {
+    this._unsubs.push(this.room.onUserJoin(({ userId } = {}) => {
+      if (userId) this.departedUsers.delete(userId);
       this.emitProfiles();
       this.emitStats();
       this.tryAutoStartRace();
     }, { replay: true }));
     this._unsubs.push(this.room.onUserLeave(({ userId }) => {
+      if (userId && userId !== this.userId) this.departedUsers.add(userId);
       if (this.isHost && userId && userId !== this.userId) this.spawnSlots.delete(userId);
       for (const [peerId, queue] of this.snapshotQueues) {
         if (queue.userId === userId) {
           this.snapshotQueues.delete(peerId);
           this.peerPings.delete(peerId);
+        }
+      }
+      for (const [peerId, mappedUserId] of this.peerUsers) {
+        if (mappedUserId === userId) {
+          this.peerUsers.delete(peerId);
+          this.peerClockOffsets.delete(peerId);
+          this.peerClockSamples.delete(peerId);
         }
       }
       this.emitProfiles();
@@ -408,7 +478,8 @@ class MultiplayerClient {
       modelId: modelId === "porsche992" || modelId === "laferrari" ? modelId : current.modelId || "laferrari",
       color: current.color || this.colorFor(this.userId),
       ready: Boolean(current.ready),
-      finished: Boolean(current.finished)
+      finished: Boolean(current.finished),
+      finishTimeMs: finite(current.finishTimeMs) ? current.finishTimeMs : null
     });
     this.emitProfiles();
   }
@@ -421,8 +492,35 @@ class MultiplayerClient {
   setWorldReady(ready) {
     this.worldReady = Boolean(ready);
   }
+  canStartGame() {
+    if (!this.isHost || !this.room || this.gameStarted) return false;
+    const stats = this.getStats();
+    // Do not release the lobby until every connected player has finished
+    // loading the shared track and has received a unique spawn assignment.
+    return stats.playerCount >= 2 && this.spawnSlots.size >= stats.playerCount;
+  }
+  startGame() {
+    if (!this.isHost || !this.room || !this.controlAction || this.gameStarted) return false;
+    const stats = this.getStats();
+    if (stats.playerCount < 2) {
+      this.emitStatus("At least two drivers must be connected before the host can start the game.");
+      return false;
+    }
+    if (this.spawnSlots.size < stats.playerCount) {
+      this.emitStatus("Wait until every connected driver has loaded the track and received a starting position.");
+      return false;
+    }
+    this.gameStarted = true;
+    const startAt = Date.now() + 250;
+    this.controlAction.send({ kind: "game-start", startAt }).catch((error) => {
+      this.emitStatus(`Could not notify every driver that the game started: ${error?.message || "connection interrupted"}`);
+    });
+    this.callbacks.onGameStart?.({ startAt });
+    this.emitStatus("Host started the game. Prepare your car on the starting grid.");
+    return true;
+  }
   setReady(ready = true) {
-    if (!this.room || this.sessionStarted || !this.profileState) return false;
+    if (!this.room || !this.gameStarted || this.sessionStarted || !this.profileState) return false;
     this.localReady = Boolean(ready);
     const current = this.profileState.get() || {};
     this.profileState.set({ ...current, ready: this.localReady });
@@ -432,16 +530,40 @@ class MultiplayerClient {
     return true;
   }
   markReady() { return this.setReady(true); }
-  setRaceFinished(finished = true) {
+  setRaceFinished(finished = true, finishTimeMs = null) {
     if (!this.profileState) return false;
     const current = this.profileState.get() || {};
-    this.profileState.set({ ...current, finished: Boolean(finished) });
+    if (finished) {
+      const measured = Number(finishTimeMs);
+      if (!Number.isFinite(measured) || measured < 0 || measured > 86400000) return false;
+      // A finish report is immutable: later frames cannot overwrite the
+      // driver's first valid finish-line crossing.
+      if (current.finished === true && finite(current.finishTimeMs)) return false;
+      this.profileState.set({ ...current, finished: true, finishTimeMs: Math.round(measured) });
+    } else {
+      this.profileState.set({ ...current, finished: false, finishTimeMs: null });
+    }
     this.emitProfiles();
     this.emitStats();
     return true;
   }
+  getDepartedUsers() {
+    return new Set(this.departedUsers);
+  }
+  getLocalTimeForHostTimestamp(hostTimestamp) {
+    const timestamp = Number(hostTimestamp);
+    if (!Number.isFinite(timestamp) || this.isHost || !this.hostUserId) return timestamp;
+    let offset = 0;
+    for (const [peerId, userId] of this.peerUsers) {
+      if (userId === this.hostUserId && finite(this.peerClockOffsets.get(peerId))) {
+        offset = this.peerClockOffsets.get(peerId);
+        break;
+      }
+    }
+    return timestamp - offset;
+  }
   tryAutoStartRace() {
-    if (!this.isHost || !this.room || this.sessionStarted || this.raceCountdownSent) return false;
+    if (!this.isHost || !this.room || !this.gameStarted || this.sessionStarted || this.raceCountdownSent) return false;
     const stats = this.getStats();
     const profiles = this.getProfiles();
     // A multiplayer grid needs at least two connected drivers. Count ready
@@ -552,8 +674,9 @@ class MultiplayerClient {
       const peers = this.room.getPeers();
       for (const peerId of Object.keys(peers || {})) {
         const id = `${this.peerId}:${++this.pingSeq}`;
-        this.pendingPings.set(id, { at: now, peerId });
-        this.pingAction.send({ kind: "ping", id }, { target: peerId }).catch(() => {
+        const sentAt = Date.now();
+        this.pendingPings.set(id, { at: now, sentAt, peerId });
+        this.pingAction.send({ kind: "ping", id, t0: sentAt }, { target: peerId }).catch(() => {
           this.pendingPings.delete(id);
         });
       }
@@ -670,10 +793,15 @@ class MultiplayerClient {
     this.spawnSlots.clear();
     this.spawnSlot = -1;
     this.localReady = false;
+    this.gameStarted = false;
     this.sessionStarted = false;
     this.raceCountdownSent = false;
     this.snapshotQueues.clear();
     this.peerPings.clear();
+    this.peerClockOffsets.clear();
+    this.peerClockSamples.clear();
+    this.peerUsers.clear();
+    this.departedUsers.clear();
     this.pendingPings.clear();
     this.snapshotSendBusy = false;
     this.lastSnapshotSend = 0;

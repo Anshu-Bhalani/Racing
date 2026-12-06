@@ -405,6 +405,42 @@ kbd { background: rgba(16, 29, 39, .86); border-color: rgba(175, 209, 227, .19);
 .race-start-copy strong { color: #f4f8fb; font: 800 23px/1 var(--font-display); letter-spacing: -.025em; }
 .race-start-copy span { color: #a6bdca; font-size: 10px; font-weight: 700; letter-spacing: .1em; }
 
+/* Shared multiplayer classification, automatically shown when every starter
+   has a recorded finish time or has disconnected as a DNF. */
+.mp-race-results-overlay {
+  position: absolute; z-index: 78; inset: 0; display: grid; place-items: center;
+  padding: max(16px, var(--safe-t)) max(12px, var(--safe-r)) max(16px, var(--safe-b)) max(12px, var(--safe-l));
+  background: rgba(2,7,11,.76); backdrop-filter: blur(13px); -webkit-backdrop-filter: blur(13px);
+  pointer-events: auto;
+}
+.mp-race-results-overlay[hidden] { display: none !important; }
+.mp-race-results-card {
+  width: min(720px, 100%); max-height: min(82dvh, 760px); overflow: auto;
+  padding: clamp(16px, 3vw, 25px); border: 1px solid rgba(121,205,231,.28); border-radius: 20px;
+  background: linear-gradient(150deg, rgba(10,23,33,.98), rgba(4,11,17,.98));
+  box-shadow: 0 28px 100px rgba(0,0,0,.52), inset 0 1px rgba(255,255,255,.055);
+}
+.mp-race-results-head { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 17px; }
+.mp-race-results-head small { color: #7fdcf3; font-size: 8px; font-weight: 900; letter-spacing: .2em; }
+.mp-race-results-head h2 { margin: 5px 0 4px; color: #f4f9fc; font: 900 clamp(22px, 4vw, 32px)/1 var(--font-display); letter-spacing: -.035em; }
+.mp-race-results-head p { margin: 0; color: #9fb5c3; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
+.mp-race-trophy { display: grid; place-items: center; flex: 0 0 54px; width: 54px; height: 54px; border: 1px solid rgba(255,207,93,.3); border-radius: 16px; background: rgba(255,190,62,.09); font-size: 27px; }
+.mp-race-results-table-wrap { overflow-x: auto; border: 1px solid rgba(172,205,222,.13); border-radius: 12px; }
+.mp-race-results-table { width: 100%; border-collapse: collapse; min-width: 480px; font-variant-numeric: tabular-nums; }
+.mp-race-results-table th { padding: 10px 11px; background: rgba(139,181,202,.08); color: #8299a8; font-size: 8px; font-weight: 900; letter-spacing: .13em; text-align: left; }
+.mp-race-results-table td { padding: 12px 11px; border-top: 1px solid rgba(172,205,222,.09); color: #dceaf1; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.mp-race-results-table td:nth-child(2) { color: var(--result-player-color, #e9f4fa); }
+.mp-race-results-table td:nth-child(4) { color: #f5f9fb; font: 800 13px/1 var(--font-display); }
+.mp-race-results-table .race-result-finished { color: #7ee4b0; font-size: 8px; letter-spacing: .12em; }
+.mp-race-results-table .race-result-dnf { color: #ff9d9d; font-size: 8px; letter-spacing: .12em; }
+.mp-race-results-note { margin: 12px 0 15px; color: #7f96a4; font-size: 9px; line-height: 1.5; }
+.mp-race-results-card > button { min-height: 42px; font-size: 10px; letter-spacing: .13em; }
+@media (max-width: 560px) {
+  .mp-race-results-card { border-radius: 15px; padding: 14px; }
+  .mp-race-results-head { margin-bottom: 12px; }
+  .mp-race-trophy { flex-basis: 43px; width: 43px; height: 43px; font-size: 22px; }
+}
+
 
 /* Compact per-car driver-assistance controls in the Settings sheet. */
 .driver-assists-group > .fine { margin: -5px 0 12px; line-height: 1.45; }

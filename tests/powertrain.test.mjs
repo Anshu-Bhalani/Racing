@@ -66,6 +66,43 @@ test('clutch pedal disconnects the engine and releasing it transmits wheel torqu
   assert.ok(withClutch.clutchSlipRadps > 0);
 });
 
+test('holding the clutch lets both engines free-rev without any combustion or hybrid wheel torque', () => {
+  for (const config of [ferrariConfig, porscheConfig]) {
+    const state = createPowertrainState(config);
+    const initialRPM = state.engineRPM;
+    const initialBatteryEnergy = state.batteryEnergyJ;
+    let result;
+    for (let index = 0; index < 120; index += 1) {
+      result = stepPowertrain(state, inputs({
+        throttle: 0.85,
+        gear: 1,
+        clutchPedal: 1,
+        drivenWheelAngularVelocityRadps: 0
+      }), config, DT);
+    }
+    assert.ok(result.engineRPM > initialRPM + 1500, 'engine should rev freely with the clutch pressed');
+    assert.equal(result.driveForceN, 0);
+    assert.deepEqual(result.wheelTorqueNm, [0, 0, 0, 0]);
+    assert.equal(result.motorTorqueNm, 0);
+    assert.equal(state.batteryEnergyJ, initialBatteryEnergy, 'disconnected hybrid motor must not consume battery energy');
+  }
+});
+
+test('neutral allows engine revving but never sends propulsion to the wheels', () => {
+  for (const config of [ferrariConfig, porscheConfig]) {
+    const state = createPowertrainState(config);
+    const initialRPM = state.engineRPM;
+    let result;
+    for (let index = 0; index < 90; index += 1) {
+      result = stepPowertrain(state, inputs({ throttle: 0.8, gear: 0, clutchPedal: 0 }), config, DT);
+    }
+    assert.ok(result.engineRPM > initialRPM + 800);
+    assert.equal(result.driveForceN, 0);
+    assert.deepEqual(result.wheelTorqueNm, [0, 0, 0, 0]);
+    assert.equal(result.motorTorqueNm, 0);
+  }
+});
+
 test('Ferrari HY-KERS adds drive torque and reports battery state of charge', () => {
   const state = createPowertrainState(ferrariConfig);
   const result = stepPowertrain(state, inputs({ throttle: 0.9 }), ferrariConfig, DT);

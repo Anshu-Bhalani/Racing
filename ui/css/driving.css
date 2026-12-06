@@ -350,6 +350,9 @@
 /* 1.3 — Racing-game navigation maps. Compact = Forza-style round heading-up GPS dial (translucent glass, cyan route).
    Expanded (tap) = clean white track outline with yellow player dot and red rivals, no frame. */
 .track-map-control {
+  position: relative;
+  appearance: none;
+  -webkit-appearance: none;
   --map-cyan: #26d9ff;
   --map-yellow: #ffd23f;
   display: grid;
@@ -398,6 +401,17 @@
 .track-map-control.is-expanded .track-map-head { display: none; }
 .track-map-control.is-expanded .track-map-foot { display: none; }
 .track-map-control.is-expanded canvas { border-radius: 0; }
+.track-map-control.is-expanded { cursor: default; }
+.track-map-close {
+  position: absolute; z-index: 3; top: max(12px, var(--safe-t)); right: max(12px, var(--safe-r));
+  display: grid; place-items: center; width: 42px; height: 42px; padding: 0;
+  border: 1px solid rgba(255,255,255,.24); border-radius: 50%;
+  background: rgba(9,15,20,.86); color: #fff; font: 400 30px/1 var(--font);
+  box-shadow: 0 8px 22px rgba(0,0,0,.35); cursor: pointer; touch-action: manipulation;
+}
+.track-map-close:hover { border-color: var(--map-cyan); background: rgba(18,31,40,.96); }
+.track-map-control:not(.is-expanded) .track-map-close { display: none; }
+.track-map-close[hidden] { display: none !important; }
 .track-map-live { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: #f4f9fc; }
 .track-map-live b { overflow: hidden; font-size: 10px; font-weight: 800; letter-spacing: .15em; text-overflow: ellipsis; white-space: nowrap; }
 .track-map-live i {
@@ -406,6 +420,24 @@
   animation: track-live-pulse 1.8s ease-in-out infinite;
 }
 @keyframes track-live-pulse { 50% { opacity: .42; box-shadow: 0 0 2px rgba(38, 217, 255, .45); } }
+
+.camera-reset-button {
+  position: absolute; z-index: 24; top: calc(var(--safe-t) + 14px); left: 50%;
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+  min-height: 40px; padding: 7px 13px; border: 1px solid rgba(75,215,255,.48);
+  border-radius: 999px; background: rgba(6,16,23,.84); color: #eaf8ff;
+  box-shadow: 0 10px 28px rgba(0,0,0,.34), 0 0 18px rgba(75,215,255,.11);
+  font: 800 10px/1 var(--font); letter-spacing: .12em; transform: translateX(-50%);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); touch-action: manipulation;
+}
+.camera-reset-button > span { color: var(--accent); font-size: 19px; line-height: .8; }
+.camera-reset-button kbd { min-width: 0; padding: 1px 6px; font-size: 9px; }
+.camera-reset-button:hover { border-color: var(--accent); background: rgba(13,29,38,.96); }
+.camera-reset-button[hidden] { display: none !important; }
+@media (max-width: 600px) {
+  .camera-reset-button { top: calc(var(--safe-t) + 8px); min-height: 34px; padding: 6px 10px; font-size: 9px; }
+}
+
 .track-map-mode {
   flex: none; padding: 4px 8px; border: 1px solid rgba(38, 217, 255, .35); border-radius: 99px;
   background: rgba(38, 217, 255, .12); color: #9eeeff; font-size: 8px; font-weight: 800; letter-spacing: .1em;
@@ -444,6 +476,14 @@
 .race-lap small { color: var(--muted); font-size: 8px; font-weight: 800; letter-spacing: .14em; }
 .race-lap strong { display: flex; align-items: baseline; gap: 3px; color: var(--text); font: 800 18px/1 var(--font-display); font-variant-numeric: tabular-nums; }
 .race-lap i { color: var(--muted); font-size: 11px; font-style: normal; }
+
+.mp-race-results-trigger {
+  min-height: 36px; padding: 8px 15px; border: 1px solid rgba(91,220,255,.42);
+  border-radius: 999px; background: rgba(5,18,27,.9); color: #bdefff;
+  font: 900 9px/1 var(--font-display); letter-spacing: .14em; cursor: pointer;
+  box-shadow: 0 8px 26px rgba(0,0,0,.25); pointer-events: auto;
+}
+.mp-race-results-trigger[hidden] { display: none !important; }
 
 /* Single-player race setup and compact timing HUD (hidden during Free Drive and multiplayer). */
 .solo-race-setup{display:grid;gap:9px;margin:14px 0 2px;padding:13px;border:1px solid rgba(143,177,194,.18);border-radius:13px;background:rgba(7,14,20,.45)}

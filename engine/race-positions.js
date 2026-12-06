@@ -5,9 +5,21 @@ export function createRaceProgressTracker(geometry, position, now = 0) {
   if (!geometry || !position || !Number.isFinite(position.x) || !Number.isFinite(position.z)) return null;
   const located = locateOnRoute(geometry, position.x, position.z);
   if (!located) return null;
+  const trackLength = Math.max(1, Number(geometry.length) || 1);
+  const finishLineS = Number.isFinite(Number(geometry.startFinishS))
+    ? ((Number(geometry.startFinishS) % trackLength) + trackLength) % trackLength
+    : 0;
+  // Express the initial grid position relative to the painted start/finish
+  // stripe. Grid cars normally begin a few metres before zero, so their value
+  // is negative until they pass the line after the green light.
+  let startProgressM = located.s - finishLineS;
+  if (startProgressM > trackLength * 0.5) startProgressM -= trackLength;
+  else if (startProgressM < -trackLength * 0.5) startProgressM += trackLength;
   return {
     previousS: located.s,
     progress: 0,
+    startProgressM,
+    finishLineS,
     lastAt: Number(now) || 0,
     lastX: position.x,
     lastZ: position.z,
@@ -51,8 +63,12 @@ export function updateRaceProgressTracker(tracker, geometry, position, now = 0) 
 /** Sort the active room roster by distance actually travelled around the track. */
 export function rankRaceParticipants(participants) {
   return [...(participants || [])].sort((a, b) => {
+    const aFinished = a?.finished === true && Number.isFinite(a.finishTimeMs) && a.finishTimeMs >= 0;
+    const bFinished = b?.finished === true && Number.isFinite(b.finishTimeMs) && b.finishTimeMs >= 0;
+    if (aFinished !== bFinished) return aFinished ? -1 : 1;
+    if (aFinished && bFinished && a.finishTimeMs !== b.finishTimeMs) return a.finishTimeMs - b.finishTimeMs;
     const gap = (Number(b.progress) || 0) - (Number(a.progress) || 0);
-    if (Math.abs(gap) > 0.35) return gap;
+    if (!aFinished && Math.abs(gap) > 0.35) return gap;
     const slotGap = (Number(a.slot) || 0) - (Number(b.slot) || 0);
     return slotGap || String(a.id || "").localeCompare(String(b.id || ""));
   }).map((participant, index) => ({ ...participant, position: index + 1 }));

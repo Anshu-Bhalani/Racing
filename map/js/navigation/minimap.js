@@ -132,6 +132,11 @@ export function normaliseTrackGeometry(payload) {
     closed: Boolean(closed),
     alignmentVersion: Number(payload?.roadAlignment?.version) || null,
     alignmentSource: typeof payload?.roadAlignment?.source === 'string' ? payload.roadAlignment.source : null,
+    // Actual painted start/finish stripe chainage from the generated module.
+    // Older maps without this value continue to use the route seam at s = 0.
+    startFinishS: finite(payload?.startFinishS)
+      ? ((Number(payload.startFinishS) % length) + length) % length
+      : 0,
     spawn,
     corners,
     start,
@@ -633,6 +638,7 @@ export function initTrackMap({ onLongPress = () => {} } = {}) {
   const title = document.getElementById('trackMapTitle');
   const mode = document.getElementById('trackMapMode');
   const foot = document.getElementById('trackMapFoot');
+  const closeButton = document.getElementById('trackMapClose');
   if (!button || !canvas) return { setExpanded() {} };
 
   const state = { geometry: null, player: null, rivals: [], rivalsAt: 0, viewMeters: 92 };
@@ -654,16 +660,17 @@ export function initTrackMap({ onLongPress = () => {} } = {}) {
     expanded = Boolean(value);
     button.classList.toggle('is-expanded', expanded);
     button.setAttribute('aria-expanded', String(expanded));
+    if (closeButton) closeButton.hidden = !expanded;
     const mapLabel = expanded
-      ? 'Full lap map. Tap to return to the nearby mini-map. Settings are available only from the mini-map.'
+      ? 'Full lap map. Use the close button in the top-right corner to return to the mini-map.'
       : 'Live mini-map. Tap to view the full lap, or hold for two seconds to open settings';
     button.setAttribute('aria-label', mapLabel);
     button.title = expanded
-      ? 'Tap to return to mini-map. Settings are available from the mini-map only.'
+      ? 'Use the top-right close button to return to the mini-map.'
       : 'Tap: full map · Hold 2 seconds: settings';
     if (title) title.textContent = expanded ? (state.geometry?.name || 'LIVE TRACK') : 'LIVE TRACK';
     if (mode) mode.textContent = expanded ? 'FULL LAP' : 'NEARBY';
-    if (foot) foot.textContent = expanded ? 'TAP TO RETURN TO MINI-MAP' : 'TAP FOR FULL LAP  ·  HOLD 2S FOR SETTINGS';
+    if (foot) foot.textContent = expanded ? 'USE TOP-RIGHT × TO RETURN' : 'TAP FOR FULL LAP  ·  HOLD 2S FOR SETTINGS';
     render();
   };
 
@@ -674,6 +681,8 @@ export function initTrackMap({ onLongPress = () => {} } = {}) {
 
   button.addEventListener('pointerdown', event => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (event.target?.closest?.('#trackMapClose')) return;
+    if (expanded) { clearPress(); pointer = null; return; }
     if (event.cancelable) event.preventDefault();
     clearPress();
     pointer = { id: event.pointerId, x: event.clientX, y: event.clientY };
@@ -701,17 +710,31 @@ export function initTrackMap({ onLongPress = () => {} } = {}) {
   const finishPointer = event => {
     if (!pointer || event.pointerId !== pointer.id) return;
     clearPress();
-    const shouldToggle = !longPressFired && !moved;
+    const shouldToggle = !expanded && !longPressFired && !moved;
     pointer = null;
-    if (shouldToggle) setExpanded(!expanded);
+    if (shouldToggle) setExpanded(true);
   };
   button.addEventListener('pointerup', finishPointer);
   button.addEventListener('pointercancel', () => { clearPress(); pointer = null; });
   button.addEventListener('lostpointercapture', () => { clearPress(); pointer = null; });
   button.addEventListener('contextmenu', event => event.preventDefault());
-  // Keep keyboard activation available; pointer interaction is handled above.
+  // Keep keyboard activation available; once expanded, only the dedicated
+  // top-right close button can collapse the map.
   button.addEventListener('click', event => {
-    if (event.detail === 0) setExpanded(!expanded);
+    if (event.detail === 0 && !expanded && !event.target?.closest?.('#trackMapClose')) setExpanded(true);
+  });
+  button.addEventListener('keydown', event => {
+    if (expanded || event.target?.closest?.('#trackMapClose')) return;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      setExpanded(true);
+    }
+  });
+  closeButton?.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    setExpanded(false);
+    button.focus({ preventScroll: true });
   });
 
   window.addEventListener(MAP_EVENT, event => {

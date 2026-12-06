@@ -172,14 +172,15 @@ export const appMarkup = `
 
   <!-- ===================== MINIMAL TOP BAR ===================== -->
   <header class="topbar">
-    <button id="trackMapToggle" class="track-map-control" type="button" aria-expanded="false" aria-controls="trackMapCanvas" aria-label="Live mini-map. Tap to view the full lap, or hold for two seconds to open settings" title="Tap: full map · Hold 2 seconds: settings">
+    <div id="trackMapToggle" class="track-map-control" role="button" tabindex="0" aria-expanded="false" aria-controls="trackMapCanvas" aria-label="Live mini-map. Tap to view the full lap, or hold for two seconds to open settings" title="Tap: full map · Hold 2 seconds: settings">
       <span class="track-map-head">
         <span class="track-map-live"><i aria-hidden="true"></i><b id="trackMapTitle">LIVE TRACK</b></span>
         <span class="track-map-mode" id="trackMapMode">NEARBY</span>
       </span>
       <canvas id="trackMapCanvas" aria-hidden="true"></canvas>
       <span class="track-map-foot" id="trackMapFoot">TAP FOR FULL MAP <i aria-hidden="true"></i> HOLD 2S FOR SETTINGS</span>
-    </button>
+      <button id="trackMapClose" class="track-map-close" type="button" aria-label="Close full map" hidden>×</button>
+    </div>
   </header>
 
   <!-- ===================== STAGE (3D + HUD) ===================== -->
@@ -187,6 +188,9 @@ export const appMarkup = `
     <section class="stage" aria-label="Interactive 3D driving simulator">
       <canvas id="carCanvas" aria-label="Interactive 3D car model"></canvas>
       <div class="stage-shade" aria-hidden="true"></div>
+      <button id="resetCameraButton" class="camera-reset-button" type="button" title="Reset camera to the default chase view (Tab)" aria-label="Reset camera to default view" hidden>
+        <span aria-hidden="true">↺</span> RESET CAMERA <kbd>Tab</kbd>
+      </button>
 
       <div class="hud">
         <div class="hud-tl">
@@ -222,6 +226,7 @@ export const appMarkup = `
         <!-- Compact driving guidance stays at the top edge of the viewport. -->
         <div class="hud-center">
           <div class="drive-msg" id="driveMsg" role="status" aria-live="polite"></div>
+          <button id="mpRaceResultsButton" class="mp-race-results-trigger" type="button" hidden>VIEW RACE RESULTS</button>
         </div>
         <section class="solo-race-hud" id="soloRaceHUD" hidden aria-label="Single-player race timing">
           <div class="solo-race-hud-head"><span id="soloRaceModeLabel">TIME TRIAL</span><span id="soloRaceGridLabel">GRID · P1</span></div>
@@ -254,6 +259,27 @@ export const appMarkup = `
           </div>
         </div>
       </div>
+
+      <section id="mpRaceResultsOverlay" class="mp-race-results-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="mpRaceResultsTitle">
+        <div class="mp-race-results-card">
+          <header class="mp-race-results-head">
+            <div>
+              <small>OFFICIAL CLASSIFICATION</small>
+              <h2 id="mpRaceResultsTitle">RACE RESULTS</h2>
+              <p id="mpRaceResultsSubtitle">All drivers have completed the race.</p>
+            </div>
+            <span class="mp-race-trophy" aria-hidden="true">🏆</span>
+          </header>
+          <div class="mp-race-results-table-wrap">
+            <table class="mp-race-results-table">
+              <thead><tr><th>POS</th><th>DRIVER</th><th>CAR</th><th>TIME</th><th>STATUS</th></tr></thead>
+              <tbody id="mpRaceResultsRows"></tbody>
+            </table>
+          </div>
+          <p class="mp-race-results-note">Finish times are measured from the synchronized green-light start and shared with every connected driver.</p>
+          <button id="mpRaceResultsClose" class="btn btn-primary btn-block" type="button">CONTINUE DRIVING</button>
+        </div>
+      </section>
 
       <!-- ===================== ON-SCREEN CONTROLS ===================== -->
       <div class="dock" id="dock">
@@ -418,8 +444,9 @@ export const appMarkup = `
                 </div>
               </div>
               <p id="mpRaceConfigLine" class="mp-ready-note mp-race-config">5 km generated circuit · 3 laps</p>
-              <p id="mpLobbyReady" class="mp-ready-note">Start your engine while waiting. Your car stays locked until the lights turn green.</p>
-              <button id="mpReadyButton" class="btn btn-primary btn-block mp-main-action" type="button" disabled>READY</button>
+              <p id="mpLobbyReady" class="mp-ready-note">Share the room code and wait for other drivers to join.</p>
+              <button id="mpStartGameButton" class="btn btn-primary btn-block mp-main-action" type="button" hidden disabled>START GAME</button>
+              <button id="mpReadyButton" class="btn btn-primary btn-block mp-main-action" type="button" hidden disabled>READY</button>
               <button id="mpLeaveRoom" class="btn btn-ghost btn-block mp-leave-action" type="button" disabled>Leave room</button>
             </section>
 

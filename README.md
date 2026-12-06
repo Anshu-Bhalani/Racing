@@ -99,14 +99,15 @@ Audio clips are mono MP3 at 112 kbps.
 
 ## Gameplay notes
 
-- **Cockpit camera:** drag the 3D view to look around; arrow keys and Settings → Camera fine-tune it. The view is saved per car on the current device.
-- **Driving:** manual gears are the PC default. Press Ctrl+Tab to open Settings when the browser passes that shortcut to the page; some browsers reserve it for switching tabs. Press S to start in neutral; when a gear is engaged, hold Shift while starting. Hold Shift and select R or 1–6 to shift, then release gradually while applying throttle. N selects neutral. Keyboard: Shift clutch, W accelerate, Space brake, S start, A/D steer. Press G to enable optional automatic gears; U/J/K then select D/N/R. Press Q while stopped to switch to optional authentic paddles; Page Up/Page Down shift, with N/R available.
+- **Cockpit camera:** drag the 3D view to look around; arrow keys and Settings → Camera fine-tune it. A top-centre **Reset Camera** control appears after a manual camera adjustment. Tap it or press **Tab** on PC to restore the default chase view. **Ctrl+Tab** opens Settings when the browser passes that shortcut to the page; some browsers reserve it for switching tabs. The view is saved per car on the current device.
+- **Driving:** manual gears are the PC default. Press S to start in neutral; when a gear is engaged, hold Shift while starting. Hold Shift and select R or 1–6 to shift, then release gradually while applying throttle. N selects neutral. With the clutch fully pressed the engine can rev but drive torque is disconnected; neutral also disconnects propulsion. On touchscreens, clutch, shifter and accelerator use independent pointer contacts, so they can be operated at the same time. Keyboard: Shift clutch, W accelerate, Space brake, S start, A/D steer. Press G to enable optional automatic gears; U/J/K then select D/N/R. Press Q while stopped to switch to optional authentic paddles; Page Up/Page Down shift, with N/R available.
+- **Track map:** tap the mini-map to expand it. While expanded, use only the **×** button in its top-right corner to return to the mini-map; tapping the map itself does not close it.
 - **Test card:** opens the car-free Track Components Viewer (4 straights, 112 curve presets, a start/finish section).
 
 ## Multiplayer room flow
 
 - Open **Multiplayer** and choose **Create room** or **Join room**.
-- The host selects a generated circuit length (1–20 km), creates the room, and shares the displayed code. The lobby shows the number of connected drivers (up to four).
+- The host selects a generated circuit length (1–20 km), creates the room, and shares the displayed code. Create Room opens a separate lobby—not the race. The lobby shows the live number/list of connected drivers (up to four); after everyone has loaded and received a grid slot, the host presses **Start Game** to move all clients to the starting grid.
 - Guests enter only the room code on the Join screen. Their device generates the host's exact circuit from the shared seed before being marked ready.
 - After each driver spawns, the driving dock is reduced to the clutch and Start Engine (S) action. Starting the engine changes that action to Ready; the complete driving controls return on the synchronized green light.
 - The host selects the total race distance in laps (1–20). The lap count is shared with every joining driver and shown in the race HUD.
@@ -116,6 +117,8 @@ Audio clips are mono MP3 at 112 kbps.
 - The host receives grid slot 1; the host assigns each joining driver the next free unique slot. Four cars use a two-column, two-row starting grid so no two players share a spawn point.
 - Each car uses a tapered, model-specific top-view collision outline. Swept movement checks prevent cars passing through one another while avoiding false collisions from the empty corners of a rectangular hitbox.
 - Multiplayer racing ranks every driver by distance actually travelled along the generated circuit. Progress is unwrapped across the start/finish line and synced in car snapshots, so all clients can show the same live 1st–4th order in the speed/gear HUD.
+- Finish times are measured from the synchronized green-light start. Each driver's first valid finish time is stored in their replicated room profile, so every client receives the same immutable result rather than timing based on when a finish notification happens to arrive.
+- Once every driver who was on the starting grid has either finished or disconnected, all connected clients automatically display the same official classification, sorted by elapsed finish time. The table shows position, driver name, car, finish time and status; a disconnected driver is shown as DNF. A **View Race Results** control reopens the classification after it is dismissed. A driver who finished and then disconnects retains their recorded result.
 - The four grid slots assign consistent colours (red, cyan, yellow and violet). Those colours appear in the room roster, above each car, and on the mini/full track map.
 - The hidden 3D physics, audio and WebGL loop is idled while the multiplayer lobby is open, then resumes when driving starts. Player roster rendering is only refreshed when profiles change.
 - Multiplayer race starts use protocol v4 so every driver must use the same updated build. Multiplayer uses Trystero/WebRTC peer connections. Serve the project over **HTTPS** (or `localhost` while developing); `file://` and insecure HTTP hosting are not supported.
@@ -134,3 +137,8 @@ The existing cockpit camera and mirror placements are retained. The existing das
 Engine-temperature warnings use `engine/physics/engine-thermal.js`; its thermal capacity, heat and cooling constants are explicitly labelled simulator estimates, not OEM coolant-temperature data. Vehicle scene templates are cached after GLB parsing and cloned for reuse; shared geometry/material/texture ownership is tracked so disposing the active car does not dispose cached resources. The cache retains two parsed vehicle templates on desktop and one on touch devices. Mobile cockpit mirror captures use 128 px targets (256 px desktop), and the existing mirror update staggering and adaptive render-resolution system are preserved. Repeated track components already use `THREE.InstancedMesh`; this stage leaves their geometry and the existing multiplayer lobby-idle behaviour unchanged. The fixed 120 Hz physics solver and existing PC/mobile input bindings are not replaced.
 
 See `docs/physics-stage-12-test-report.md` and `docs/physics-stage-12-change-summary.md`. Static and automated tests validate the physics signal mapping, car-specific audio manifests and original GLB node support. Interactive browser audio balance, wiper motion, actual headlights, PC driving, mobile haptics and multiplayer runtime still require manual testing on target devices; these are not claimed as browser-verified in the Stage 12 report.
+
+### Camera shortcuts
+
+- Tab: Reset the camera to the default chase view while driving.
+- Ctrl+Tab: Open Settings.

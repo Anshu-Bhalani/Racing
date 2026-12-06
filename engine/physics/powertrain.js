@@ -255,11 +255,10 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   const preClutchTorqueNm = combustionTorqueNm + idleControlTorqueNm + revMatchTorqueNm - frictionTorqueNm - engineBrakeTorqueNm;
 
   let clutchEngagement = getClutchEngagement(pedal);
-  if (transmissionMode === 'authentic') {
-    if (shiftActive) clutchEngagement = 0;
-    else if (transmission.kind === 'dual-clutch') clutchEngagement = 1;
-    else if (Math.abs(speedMps) > 2.0) clutchEngagement = 1;
-  }
+  if (transmissionMode === 'authentic' && shiftActive) clutchEngagement = 0;
+  // The driver-operated clutch pedal remains authoritative in every mode.
+  // Automatic DCT/sequential clutch assistance applies only when the pedal is
+  // released; pressing it must disconnect both combustion and hybrid torque.
   const gearSelected = gear !== 0 && Math.abs(ratio) > 1e-6;
   const canCouple = gearSelected && clutchEngagement > 1e-4 && !shiftActive;
   const clutchSlipRadps = state.engineOmegaRadps - inputShaftOmega;
@@ -304,7 +303,7 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   const motorOmega = Math.max(24, Math.abs(inputShaftOmega || wheelOmega * finalDrive || state.engineOmegaRadps));
   const motorPowerLimitW = Math.max(0, finite(hybrid.motorPowerW, 0));
   const motorTorqueLimitNm = Math.max(0, finite(hybrid.motorPeakTorqueNm, 0));
-  if (hybrid.enabled && engineRunning && gearSelected && !shiftActive && throttle > 0.015 && soc > finite(hybrid.minimumAssistSoc, 0.12)) {
+  if (hybrid.enabled && engineRunning && gearSelected && clutchEngagement > 1e-4 && !shiftActive && throttle > 0.015 && soc > finite(hybrid.minimumAssistSoc, 0.12)) {
     const socScale = clamp((soc - finite(hybrid.minimumAssistSoc, 0.12)) / Math.max(0.05, 1 - finite(hybrid.minimumAssistSoc, 0.12)), 0, 1);
     motorTorqueNm = Math.min(motorTorqueLimitNm, motorPowerLimitW / motorOmega) * throttle * socScale;
     motorPowerW = Math.min(motorPowerLimitW, motorTorqueNm * motorOmega);
