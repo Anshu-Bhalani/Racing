@@ -5,9 +5,12 @@
  * engine start/stall, selected gear and the driver's clutch pedal; this module
  * converts those inputs into per-wheel drive/regen torque and engine RPM.
  */
+import { ENGINE_MAP_PROFILES, HYBRID_DEPLOYMENT_PROFILES } from './vehicle-setup.js';
+
 export const POWERTRAIN_STATUS = 'active-engine-clutch-gearbox-and-hybrid-model';
 
 const TAU = Math.PI * 2;
+
 const RPM_TO_RADPS = TAU / 60;
 const RADPS_TO_RPM = 60 / TAU;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -93,6 +96,17 @@ export function getGearSpeedAtRPM(vehicleConfig, gear, wheelRadiusM, rpm) {
   return wheelOmega * radius;
 }
 
+/** Engine-to-wheel torque multiplication for the selected gear (before tyre grip limits). */
+export function getGearWheelTorqueMultiplier(vehicleConfig, gear) {
+  // Keep reverse signed so its wheel torque reverses direction while engine
+  // crank speed remains positive.
+  const ratio = getGearRatio(vehicleConfig, gear);
+  const transmission = transmissionConfig(vehicleConfig);
+  const finalDrive = Math.max(0.1, finite(transmission.finalDriveRatio, 1));
+  const efficiency = clamp(finite(transmission.efficiency, 0.92), 0.5, 1);
+  return ratio * finalDrive * efficiency;
+}
+
 export function getEngineRPMFromWheelSpeed(vehicleConfig, gear, wheelRadiusM, speedMps) {
   const ratio = Math.abs(getGearRatio(vehicleConfig, gear));
   const finalDrive = Math.max(0.1, finite(transmissionConfig(vehicleConfig).finalDriveRatio, 1));
@@ -164,7 +178,16 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   const engine = engineConfig(vehicleConfig);
   const transmission = transmissionConfig(vehicleConfig);
   const hybrid = hybridConfig(vehicleConfig);
-  const throttle = clamp(finite(driverInputs?.throttle), 0, 1);
+  const rawThrottle = clamp(finite(driverInputs?.throttle), 0, 1);
+  const engineMapId = ENGINE_MAP_PROFILES[driverInputs?.engineMap] ? driverInputs.engineMap : 'road';
+  const engineMap = ENGINE_MAP_PROFILES[engineMapId];
+  // Map the pedal before it enters the engine and hybrid models. Sport sharpens
+  // partial-pedal response without inventing extra peak engine power; Wet limits
+  // delivered torque and softens the first part of the pedal travel.
+  const throttle = clamp(Math.pow(rawThrottle, engineMap.throttleExponent) * engineMap.torqueScale, 0, 1);
+  const hybridDeploymentId = HYBRID_DEPLOYMENT_PROFILES[driverInputs?.hybridDeploymentMode]
+    ? driverInputs.hybridDeploymentMode : 'boost';
+  const hybridDeployment = HYBRID_DEPLOYMENT_PROFILES[hybridDeploymentId];
   const brake = clamp(finite(driverInputs?.brake), 0, 1);
   const pedal = clamp(finite(driverInputs?.clutchPedal), 0, 1);
   const gear = Math.trunc(finite(driverInputs?.gear));
@@ -238,14 +261,43 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   if (state.revLimiterActive && rpm < limiterRPM - 260) state.revLimiterActive = false;
   if (rpm >= limiterRPM) state.revLimiterActive = true;
 
+  let clutchEngagement = getClutchEngagement(pedal);
+  if (transmissionMode === 'authentic' && shiftActive) clutchEngagement = 0;
+  // The driver-operated clutch pedal remains authoritative in every mode.
+  // A pressed clutch disconnects the engine; a fully released clutch couples
+  // engine speed to the gearbox's kinematic road-speed requirement.
+  const gearSelected = gear !== 0 && Math.abs(ratio) > 1e-6;
+  const coupledEngineRPM = inputShaftOmega * RADPS_TO_RPM;
+  const stallSpeedRPM = Math.max(450, finite(engine.stallRecoveryRPM, idleRPM * 0.58));
+  const stronglyCoupled = gearSelected && clutchEngagement > 0.84 && !shiftActive;
+  const vehicleSpeedAbsForLugging = Math.abs(speedMps);
+  const selfManagingDualClutch = transmissionMode === 'authentic' && transmission.kind === 'dual-clutch';
+  // The speed/gear relation determines the engine speed required by a locked
+  // clutch: RPM = (v / r) * gearRatio * finalDrive * 60 / (2*pi).
+  // A high gear that demands less than stallRecoveryRPM mechanically lugs the
+  // engine. The Ferrari DCT's self-managed clutch may slip to protect it;
+  // manual H-pattern and the Porsche sequential gearbox cannot do that.
+  const luggingApplies = stronglyCoupled && gear > 2 && vehicleSpeedAbsForLugging > 0.8 && !selfManagingDualClutch;
+  const luggingThresholdRPM = stallSpeedRPM * 1.30;
+  const luggingSeverity = luggingApplies
+    ? clamp((luggingThresholdRPM - coupledEngineRPM) / Math.max(1, luggingThresholdRPM), 0, 1)
+    : 0;
+  const luggingTorqueScale = luggingApplies
+    ? clamp(1 - luggingSeverity * 0.72, 0.18, 1)
+    : 1;
+
   const torqueAtRPM = sampleEngineTorque(engine.torqueCurve, rpm);
   const limiterCut = state.revLimiterActive || rpm >= limiterRPM;
   const fuelScale = fuelAvailable ? 1 : 0;
   const combustionTorqueNm = limiterCut ? 0 : torqueAtRPM * throttle * fuelScale;
   const idleErrorRPM = idleRPM - rpm;
-  const idleControlTorqueNm = fuelAvailable
+  let idleControlTorqueNm = fuelAvailable
     ? clamp(idleErrorRPM * Math.max(0.15, finite(engine.idleGovernorNmPerRPM, 0.9)), 0, finite(engine.idleGovernorMaxTorqueNm, 180))
     : 0;
+  // The idle governor cannot magically hold idle against a mechanically
+  // over-tall gear with the clutch locked. It remains available while the
+  // clutch is slipped or disconnected.
+  if (luggingApplies) idleControlTorqueNm *= 1 - luggingSeverity * 0.72;
   const frictionTorqueNm = Math.max(0, finite(engine.frictionBaseTorqueNm, 18) + rpm * Math.max(0, finite(engine.frictionTorquePerRPM, 0.0018)));
   const engineBrakeTorqueNm = Math.max(0, finite(engine.engineBrakeTorqueNm, 38)) * (1 - throttle);
   const revMatchError = state.revMatchTargetOmegaRadps === null ? 0 : state.revMatchTargetOmegaRadps - state.engineOmegaRadps;
@@ -253,32 +305,32 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
     ? Math.min(finite(transmission.revMatchBlipMaxTorqueNm, 140), revMatchError * finite(transmission.revMatchGainNmPerRadps, 0.45))
     : 0;
   const preClutchTorqueNm = combustionTorqueNm + idleControlTorqueNm + revMatchTorqueNm - frictionTorqueNm - engineBrakeTorqueNm;
-
-  let clutchEngagement = getClutchEngagement(pedal);
-  if (transmissionMode === 'authentic' && shiftActive) clutchEngagement = 0;
-  // The driver-operated clutch pedal remains authoritative in every mode.
-  // Automatic DCT/sequential clutch assistance applies only when the pedal is
-  // released; pressing it must disconnect both combustion and hybrid torque.
-  const gearSelected = gear !== 0 && Math.abs(ratio) > 1e-6;
   const canCouple = gearSelected && clutchEngagement > 1e-4 && !shiftActive;
   const clutchSlipRadps = state.engineOmegaRadps - inputShaftOmega;
   const clutchCapacityNm = Math.max(0, finite(transmission.clutchCapacityNm, 1000)) * clutchEngagement;
   const clutchDamping = Math.max(0, finite(transmission.clutchDampingNmPerRadps, 12));
   let clutchTorqueNm = 0;
-  if (engineRunning && canCouple) {
-    const requestedClutchTorqueNm = clutchSlipRadps * clutchDamping;
-    // The clutch cannot transmit more positive torque than the engine is
-    // currently producing; this preserves a believable launch/stall response.
-    const launchReserveNm = Math.max(0, finite(transmission.clutchLaunchReserveNm, 12));
-    // The clutch may transmit only the torque the powertrain can react against
-    // in either direction. Letting wheel-to-engine slip use the full hardware
-    // clutch capacity creates an artificial torque spike and can reverse a wheel.
-    const transferLimitNm = Math.min(clutchCapacityNm, Math.abs(preClutchTorqueNm) + launchReserveNm);
-    clutchTorqueNm = clamp(requestedClutchTorqueNm, -transferLimitNm, transferLimitNm);
+  let nextEngineOmega;
+  const lockedClutch = luggingApplies && clutchEngagement >= 0.98;
+  if (engineRunning && canCouple && lockedClutch) {
+    // In the lugging band the clutch is treated as locked: the crankshaft must
+    // follow wheel speed, and only net engine torque is available at the input
+    // shaft. This avoids the old slip-damper behaviour letting the engine rev
+    // independently of a tall gear that has already pulled it below idle.
+    clutchTorqueNm = clamp(preClutchTorqueNm, -clutchCapacityNm, clutchCapacityNm);
+    nextEngineOmega = inputShaftOmega;
+  } else {
+    if (engineRunning && canCouple) {
+      const requestedClutchTorqueNm = clutchSlipRadps * clutchDamping;
+      // Limit ordinary clutch transfer to the current engine reaction plus a
+      // small launch reserve. This avoids a torque impulse during normal starts.
+      const launchReserveNm = Math.max(0, finite(transmission.clutchLaunchReserveNm, 12));
+      const transferLimitNm = Math.min(clutchCapacityNm, Math.abs(preClutchTorqueNm) + launchReserveNm);
+      clutchTorqueNm = clamp(requestedClutchTorqueNm, -transferLimitNm, transferLimitNm);
+    }
+    const engineNetTorqueNm = preClutchTorqueNm - clutchTorqueNm;
+    nextEngineOmega = state.engineOmegaRadps + engineNetTorqueNm / inertia * dt;
   }
-
-  const engineNetTorqueNm = preClutchTorqueNm - clutchTorqueNm;
-  let nextEngineOmega = state.engineOmegaRadps + engineNetTorqueNm / inertia * dt;
   const maxOmega = limiterRPM * RPM_TO_RADPS;
   nextEngineOmega = clamp(nextEngineOmega, 0, maxOmega);
   if (nextEngineOmega >= maxOmega - 1e-5) state.revLimiterActive = true;
@@ -305,7 +357,7 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   const motorTorqueLimitNm = Math.max(0, finite(hybrid.motorPeakTorqueNm, 0));
   if (hybrid.enabled && engineRunning && gearSelected && clutchEngagement > 1e-4 && !shiftActive && throttle > 0.015 && soc > finite(hybrid.minimumAssistSoc, 0.12)) {
     const socScale = clamp((soc - finite(hybrid.minimumAssistSoc, 0.12)) / Math.max(0.05, 1 - finite(hybrid.minimumAssistSoc, 0.12)), 0, 1);
-    motorTorqueNm = Math.min(motorTorqueLimitNm, motorPowerLimitW / motorOmega) * throttle * socScale;
+    motorTorqueNm = Math.min(motorTorqueLimitNm, motorPowerLimitW / motorOmega) * throttle * socScale * hybridDeployment.assistScale;
     motorPowerW = Math.min(motorPowerLimitW, motorTorqueNm * motorOmega);
   }
 
@@ -314,19 +366,23 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   const gearSpeedTorqueScale = Number.isFinite(gearSpeedLimitMps)
     ? clamp((gearSpeedLimitMps - Math.abs(speedMps)) / gearSpeedMarginMps, 0, 1)
     : 1;
-  const rawEngineOutputTorqueNm = (clutchTorqueNm + motorTorqueNm) * ratio * finalDrive * clamp(finite(transmission.efficiency, 0.92), 0.5, 1);
+  const gearTorqueMultiplier = getGearWheelTorqueMultiplier(vehicleConfig, gear);
+  const rawEngineOutputTorqueNm = (clutchTorqueNm + motorTorqueNm) * gearTorqueMultiplier;
   // A forward gear has a physical speed ceiling at the engine limiter. Fade
   // positive propulsion into that ceiling while retaining engine braking.
+  // Tall-gear lugging further reduces positive output as the mechanically
+  // coupled engine speed falls below its stable operating band.
   const engineOutputTorqueNm = rawEngineOutputTorqueNm >= 0
-    ? rawEngineOutputTorqueNm * gearSpeedTorqueScale
+    ? rawEngineOutputTorqueNm * gearSpeedTorqueScale * luggingTorqueScale
     : rawEngineOutputTorqueNm;
   const brakeForceN = Math.max(0, finite(driverInputs?.brakeForceN));
-  const regenPowerLimitW = Math.max(0, finite(hybrid.regenMaxPowerW, 0)) * brake;
+  const regenPowerLimitW = Math.max(0, finite(hybrid.regenMaxPowerW, 0)) * hybridDeployment.regenPowerScale * brake;
   const batteryChargeHeadroomScale = clamp((1 - soc) / Math.max(0.04, finite(hybrid.regenTaperSocRange, 0.18)), 0, 1);
   const vehicleSpeedAbs = Math.max(0, Math.abs(speedMps));
   if (hybrid.enabled && engineRunning && gearSelected && !shiftActive && brake > 0.01 && vehicleSpeedAbs > 1.0 && soc < 0.999) {
     const regenerativePowerAvailableW = Math.min(regenPowerLimitW, motorPowerLimitW) * batteryChargeHeadroomScale;
-    regenBrakeForceN = Math.min(brakeForceN * clamp(finite(hybrid.regenBrakeShare, 0.42), 0, 0.8), regenerativePowerAvailableW / Math.max(1.5, vehicleSpeedAbs));
+    const regenBrakeShare = clamp(finite(hybrid.regenBrakeShare, 0.42) * hybridDeployment.regenShareScale, 0, 0.8);
+    regenBrakeForceN = Math.min(brakeForceN * regenBrakeShare, regenerativePowerAvailableW / Math.max(1.5, vehicleSpeedAbs));
     regenPowerW = regenBrakeForceN * vehicleSpeedAbs;
     regenWheelTorqueNm = regenBrakeForceN * wheelRadiusM;
   }
@@ -352,9 +408,13 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
   state.wheelTorqueNm = wheelTorqueNm;
   state.revLimiterActive = state.revLimiterActive || state.engineRPM >= limiterRPM - 1e-3;
 
-  const stallSpeedRPM = Math.max(450, finite(engine.stallRecoveryRPM, idleRPM * 0.58));
-  const selfManagingDualClutch = transmissionMode === 'authentic' && transmission.kind === 'dual-clutch';
-  const stallRisk = gearSelected && clutchEngagement > 0.72 && state.engineRPM < stallSpeedRPM && throttle < 0.28 && !selfManagingDualClutch;
+  const lowRoadSpeedTallGearStall = luggingApplies && coupledEngineRPM < stallSpeedRPM;
+  const lowRPMIdleStall = gearSelected && clutchEngagement > 0.72
+    && state.engineRPM < stallSpeedRPM && throttle < 0.28;
+  // A high gear at a road speed that forces the crank below sustainable RPM
+  // can stall even at high throttle. The clutch must be released for this to
+  // happen; pressing it removes the mechanical coupling and clears the risk.
+  const stallRisk = (lowRoadSpeedTallGearStall || lowRPMIdleStall) && !selfManagingDualClutch;
   return {
     implemented: true,
     engineRPM: state.engineRPM,
@@ -377,6 +437,14 @@ export function stepPowertrain(state, driverInputs, vehicleConfig, dtSeconds) {
     revLimiterActive: state.revLimiterActive,
     shiftActive,
     gearSpeedLimitMps,
-    gearSpeedTorqueScale
+    gearSpeedTorqueScale,
+    gearTorqueMultiplier,
+    coupledEngineRPM,
+    lockedClutch,
+    luggingSeverity,
+    luggingTorqueScale,
+    engineMap: engineMapId,
+    mappedThrottle: throttle,
+    hybridDeployment: hybrid.enabled ? hybridDeploymentId : 'not-applicable'
   };
 }
