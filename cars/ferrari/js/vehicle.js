@@ -38,8 +38,7 @@ function prepareWheelRig(root, status) {
       const childMesh = objects.find(
         (object) => {
           const name = normalise(object.name);
-          return name.startsWith(`${exactName}
- `) && object.parent;
+          return name.startsWith(`${exactName} `) && object.parent;
         }
       );
       if (childMesh && childMesh.parent) wheelGroup = childMesh.parent;
@@ -48,14 +47,12 @@ function prepareWheelRig(root, status) {
       wheelGroup = objects.find(
         (object) => {
           const name = normalise(object.name);
-          return name === exactName || name.startsWith(`${exactName}
- `);
+          return name === exactName || name.startsWith(`${exactName} `);
         }
       );
     }
     if (!wheelGroup || !wheelGroup.parent) {
-      console.warn(`Wheel assembly ${exactName}
- was not found. Model nodes:`, objects.map((o) => o.name).filter(Boolean));
+      console.warn(`Wheel assembly ${exactName} was not found. Model nodes:`, objects.map((o) => o.name).filter(Boolean));
       continue;
     }
     let brakeRotor = null;
@@ -78,20 +75,16 @@ function prepareWheelRig(root, status) {
     originalWorldMatrix.decompose(worldPosition, worldQuaternion, worldScale);
     const pivotQuaternionInRoot = inverseRootQuaternion.clone().multiply(worldQuaternion).normalize();
     const mount = new THREE.Group();
-    mount.name = `${exactName}
-_mount`;
+    mount.name = `${exactName}_mount`;
     mount.position.copy(centreInRoot);
     mount.quaternion.copy(pivotQuaternionInRoot);
     mount.scale.set(1, 1, 1);
     const steerPivot = new THREE.Group();
-    steerPivot.name = `${exactName}
-_steerPivot`;
+    steerPivot.name = `${exactName}_steerPivot`;
     const spinPivot = new THREE.Group();
-    spinPivot.name = `${exactName}
-_spinPivot`;
+    spinPivot.name = `${exactName}_spinPivot`;
     const rotorPivot = new THREE.Group();
-    rotorPivot.name = `${exactName}
-_brakeRotorPivot`;
+    rotorPivot.name = `${exactName}_brakeRotorPivot`;
     const mountLocalMatrix = new THREE.Matrix4().compose(
       mount.position,
       mount.quaternion,
@@ -114,8 +107,7 @@ _brakeRotorPivot`;
       rotorPivot.attach(brakeRotor);
       root.updateMatrixWorld(true);
     } else {
-      console.warn(`Brake rotor mesh for ${exactName}
- was not found.`);
+      console.warn(`Brake rotor mesh for ${exactName} was not found.`);
     }
     wheelRig.push(
       {
@@ -148,9 +140,7 @@ _brakeRotorPivot`;
   }
   root.updateMatrixWorld(true);
   const rotorCount = wheelRig.filter((wheel) => wheel.brakeRotor).length;
-  status.textContent = wheelRig.length === 4 && rotorCount === 4 ? "4/4 wheels + rotors + calipers · 6-speed H-pattern / 7-speed DCT option" : `${wheelRig.length}
-/4 wheels · ${rotorCount}
-/4 brake rotors connected`;
+  status.textContent = wheelRig.length === 4 && rotorCount === 4 ? "4/4 wheels + rotors + calipers · 6-speed H-pattern / 7-speed DCT option" : `${wheelRig.length}/4 wheels · ${rotorCount}/4 brake rotors connected`;
   console.info("LaFerrari wheel assemblies connected:", wheelRig.map((wheel) => wheel.name));
   return wheelRig;
 }

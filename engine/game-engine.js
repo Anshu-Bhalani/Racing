@@ -20,12 +20,14 @@ import { createSoloRaceSession, startSoloRaceSession, updateSoloRaceSession, aba
 import { createAiRaceField, startAiRaceField, updateAiRaceField, stopAiRaceField } from "./ai-racing.js";
 import { resolveRegisteredTrackComponentCollisions } from "../map/js/core/track-component-collision.js";
 import { findTrackSurfaceMetadata } from "../map/js/core/track-surface-metadata.js";
+import { SurfaceHeightIndex } from "./physics/surface-height-index.js";
 import { FixedStepClock } from "./physics/fixed-step-clock.js";
 import { createPhysicsTelemetrySnapshot } from "./physics/telemetry.js";
-import { createEngineThermalState, stepEngineThermal } from "./physics/engine-thermal.js";
+import { createEngineThermalState, stepEngineThermal, getEngineThermalPowerScale } from "./physics/engine-thermal.js";
 import { derivePhysicsAudioSignals, getPhysicsAudioTransitionSignals } from "./audio-physics.js";
 import { createPhysicsDiagnosticsState, inspectPhysicsFrame } from "./physics/physics-diagnostics.js";
 import { createPhysicsVehicleContext } from "./physics/index.js";
+import { createVehicleSetupConfig, createRandomVehicleSetup, hashPhysicsSeed } from "./physics/vehicle-setup.js";
 import { createVehicleDynamicsState, stepVehicleDynamics, resetVehicleDynamicsState } from "./physics/vehicle-dynamics.js";
 import { createCollisionDamageState, resetCollisionDamageState, advanceCollisionDamageStep, resolveCollisionEvent, getCollisionDamageEffects, getVehicleContactPointLocal } from "./physics/collision-damage.js";
 import { createPowertrainState, stepPowertrain, requestTransmissionShift, getGearSpeedAtRPM, getGearRatio } from "./physics/powertrain.js";
@@ -53,6 +55,14 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   const tcLevelControl = document.getElementById("tcLevel");
   const stabilityControlInput = document.getElementById("stabilityControl");
   const brakeBalanceControl = document.getElementById("brakeBalance");
+  const physicsModeControl = document.getElementById("physicsMode");
+  const engineMapControl = document.getElementById("engineMap");
+  const hybridDeploymentControl = document.getElementById("hybridDeployment");
+  const tyreCompoundControl = document.getElementById("tyreCompound");
+  const frontTyrePressureControl = document.getElementById("frontTyrePressure");
+  const rearTyrePressureControl = document.getElementById("rearTyrePressure");
+  const suspensionPresetControl = document.getElementById("suspensionPreset");
+  const differentialPresetControl = document.getElementById("differentialPreset");
   const feedbackIntensityControl = document.getElementById("feedbackIntensity");
   const mobileHapticsControl = document.getElementById("mobileHaptics");
   const headlightsButton = document.getElementById("headlightsToggle");
@@ -171,7 +181,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   const mpWorldProgressValue = document.getElementById("mpWorldProgressValue");
   const mpWorldProgressBar = document.getElementById("mpWorldProgressBar");
   const mpWorldProgressText = document.getElementById("mpWorldProgressText");
-  let renderer, scene, camera, orbit, carRoot, environmentTarget;
+  let renderer, scene, camera, orbit, carRoot, environmentTarget, racingSkyTexture;
   let circuitMap = null;
   let randomCircuitMap = null;
   let raceTrackGeometry = null;
@@ -284,6 +294,8 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let suspensionRoadHeights = [0, 0, 0, 0];
   let wheelRoadSurfaceSamples = Array.from({ length: 4 }, () => ({ surfaceType: 'dry-asphalt', worldX: 0, worldZ: 0 }));
   let suspensionSurfaceSampleCounter = 0;
+  let physicsTelemetryOverlayEl = null;
+  let environmentInputsCache = null, environmentInputsReadAt = 0, cachedEnvironmentControls = null;
   let loaded = false;
   let lastFrame = 0;
   const physicsClock = new FixedStepClock({ hz: 120, maxSubSteps: 12, maxFrameDelta: 0.1 });
@@ -312,6 +324,13 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   let lastUiRenderTime = 0;
   let lastPerformanceScaleAt = 0;
   let frameTimeEmaMs = 16.7;
+  // Render distance. Barricades stay visible (as simplified real meshes) out to 1500 m, the
+  // fog is ~fully opaque by 1550 m and the camera far plane (1700 m) sits behind it, so
+  // nothing visibly pops in or out at the horizon.
+  const DRIVE_FOG_NEAR_M = 450;
+  const DRIVE_FOG_FAR_M = 1550;
+  const DRIVE_CAMERA_FAR_M = 1700;
+  const DRIVE_CAMERA_NEAR_M = 0.3;
   let renderPixelRatioCap = 1.25;
   let renderPixelRatioFloor = 0.9;
   let orbitDampingFrames = 0;
@@ -361,6 +380,159 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       stabilityControl: stabilityControlInput?.value !== "off",
       brakeBalance: balanceValue === "vehicle" ? configuredBias : clamp(Number(balanceValue) / 100, 0.5, 0.8)
     };
+  }
+  function readVehicleSetupSettings() {
+    return {
+      physicsMode: physicsModeControl?.value === "random" ? "random" : "custom",
+      engineMap: engineMapControl?.value || "road",
+      hybridDeployment: hybridDeploymentControl?.value || "boost",
+      tyreCompound: tyreCompoundControl?.value || "medium",
+      frontTyrePressureKPa: Number(frontTyrePressureControl?.value),
+      rearTyrePressureKPa: Number(rearTyrePressureControl?.value),
+      suspensionPreset: suspensionPresetControl?.value || "sport",
+      differentialPreset: differentialPresetControl?.value || "balanced"
+    };
+  }
+  function updateVehicleSetupStatus(settings = readVehicleSetupSettings()) {
+    const statusNode = document.getElementById("carSetupStatus");
+    if (!statusNode || !activeModelId) return;
+    const vehicleName = activeModelId === "porsche992" ? "Porsche GT3 R" : "LaFerrari";
+    const pressureFront = Number.isFinite(settings.frontTyrePressureKPa) ? settings.frontTyrePressureKPa : activePhysicsContext?.config?.tyres?.coldPressureKPa?.front;
+    const pressureRear = Number.isFinite(settings.rearTyrePressureKPa) ? settings.rearTyrePressureKPa : activePhysicsContext?.config?.tyres?.coldPressureKPa?.rear;
+    const labels = {
+      engineMap: { road: "Road", sport: "Sport", wet: "Wet" },
+      tyreCompound: { soft: "Soft", medium: "Medium", hard: "Hard", intermediate: "Intermediate", wet: "Wet" },
+      suspensionPreset: { road: "Road", sport: "Sport", track: "Track" },
+      differentialPreset: { open: "Open", balanced: "Balanced", locked: "High lock" },
+      hybridDeployment: { balanced: "Balanced", boost: "Boost", harvest: "Harvest" }
+    };
+    const enduranceCompoundIsActive = currentExperience === "open-world" && Boolean(enduranceState?.enabled);
+    const activeCompound = enduranceCompoundIsActive
+      ? (enduranceState.selectedCompound || enduranceTyreCompoundControl?.value || settings.tyreCompound)
+      : settings.tyreCompound;
+    const parts = [
+      `${settings.physicsMode === "random" ? "RANDOM" : "CUSTOM"} PHYSICS`,
+      `${vehicleName} LIVE`,
+      `${labels.engineMap[settings.engineMap] || "Road"} map`,
+      `${labels.tyreCompound[activeCompound] || "Medium"} tyres${enduranceCompoundIsActive ? " (endurance)" : ""}`,
+      `F/R ${Math.round(pressureFront)} / ${Math.round(pressureRear)} kPa`,
+      `${labels.suspensionPreset[settings.suspensionPreset] || "Sport"} suspension`,
+      `${labels.differentialPreset[settings.differentialPreset] || "Balanced"} differential`
+    ];
+    if (activeModelId === "laferrari") parts.push(`${labels.hybridDeployment[settings.hybridDeployment] || "Boost"} HY-KERS`);
+    statusNode.textContent = `APPLIED TO LIVE PHYSICS · ${parts.join(" · ")}`;
+    statusNode.dataset.applied = "true";
+  }
+  function applyActiveVehicleSetup() {
+    if (!activeModelId) return false;
+    const baseConfig = physicsConfigByModel[activeModelId];
+    if (!baseConfig) return false;
+    const setup = readVehicleSetupSettings();
+    const runtimeConfig = createVehicleSetupConfig(baseConfig, setup);
+    activePhysicsContext = createPhysicsVehicleContext(activeModelId, runtimeConfig);
+    if (enduranceState?.vehicleId === activeModelId) {
+      const useEnduranceCompound = currentExperience === "open-world" && enduranceState.enabled;
+      const selectedCompound = useEnduranceCompound
+        ? (enduranceState.selectedCompound || enduranceTyreCompoundControl?.value || setup.tyreCompound)
+        : runtimeConfig.tyres.setupCompound;
+      enduranceState.selectedCompound = selectedCompound;
+      enduranceState.tyres.forEach((tyre, index) => {
+        const axle = index < 2 ? "front" : "rear";
+        tyre.compound = selectedCompound;
+        tyre.coldPressureKPa = runtimeConfig.tyres.coldPressureKPa[axle];
+        tyre.targetHotPressureKPa = runtimeConfig.tyres.targetHotPressureKPa[axle];
+      });
+    }
+    updateVehicleSetupStatus(setup);
+    return true;
+  }
+  let physicsProfileToastTimer = 0;
+  function showPhysicsProfileToast() {
+    const toast = document.getElementById("physicsProfileToast");
+    if (!toast || !activePhysicsContext?.config) return;
+    const setup = activePhysicsContext.config.setup || readVehicleSetupSettings();
+    const vehicleName = activeModelId === "porsche992" ? "PORSCHE 911 GT3 R" : "FERRARI LAFERRARI";
+    const map = ({ road: "ROAD", sport: "SPORT", wet: "WET" })[setup.engineMap] || "ROAD";
+    const tyre = String(setup.tyreCompound || "medium").toUpperCase();
+    const suspension = ({ road: "ROAD", sport: "SPORT", track: "TRACK" })[setup.suspensionPreset] || "SPORT";
+    const differential = ({ open: "OPEN", balanced: "BALANCED", locked: "HIGH LOCK" })[setup.differentialPreset] || "BALANCED";
+    const frontPressure = Math.round(Number(setup.frontTyrePressureKPa) || 0);
+    const rearPressure = Math.round(Number(setup.rearTyrePressureKPa) || 0);
+    const details = [
+      `${map} engine map`, `${tyre} tyres`, `F/R ${frontPressure}/${rearPressure} kPa`,
+      `${suspension} suspension`, `${differential} differential`
+    ];
+    if (activeModelId === "laferrari") details.push(`${String(setup.hybridDeployment || "boost").toUpperCase()} HY-KERS`);
+    const title = document.getElementById("physicsProfileToastTitle");
+    const kicker = document.getElementById("physicsProfileToastKicker");
+    const body = document.getElementById("physicsProfileToastDetails");
+    if (kicker) kicker.textContent = `${vehicleName} · SESSION SETUP`;
+    if (title) title.textContent = setup.physicsMode === "random" ? "RANDOM PHYSICS SELECTED" : "CUSTOM PHYSICS SELECTED";
+    if (body) body.textContent = details.join("  ·  ");
+    toast.dataset.mode = setup.physicsMode === "random" ? "random" : "custom";
+    toast.hidden = false;
+    toast.classList.remove("is-visible");
+    requestAnimationFrame(() => toast.classList.add("is-visible"));
+    window.clearTimeout(physicsProfileToastTimer);
+    physicsProfileToastTimer = window.setTimeout(() => {
+      toast.classList.remove("is-visible");
+      window.setTimeout(() => { toast.hidden = true; }, 260);
+    }, 5600);
+  }
+  function writeVehicleSetupControls(settings) {
+    const fields = {
+      physicsMode: settings.physicsMode || "custom",
+      engineMap: settings.engineMap,
+      hybridDeployment: settings.hybridDeployment,
+      tyreCompound: settings.tyreCompound,
+      frontTyrePressure: settings.frontTyrePressureKPa,
+      rearTyrePressure: settings.rearTyrePressureKPa,
+      suspensionPreset: settings.suspensionPreset,
+      differentialPreset: settings.differentialPreset
+    };
+    for (const [id, value] of Object.entries(fields)) {
+      const control = document.getElementById(id);
+      if (control && value !== undefined && value !== null) control.value = String(value);
+    }
+    const homeMode = document.getElementById("physicsModeHome");
+    if (homeMode) homeMode.value = fields.physicsMode;
+  }
+  function applySessionVehiclePhysicsSetup(seedSource) {
+    if (!activeModelId) return false;
+    const baseConfig = physicsConfigByModel[activeModelId];
+    if (!baseConfig) return false;
+    let settings = readVehicleSetupSettings();
+    if (settings.physicsMode === "random") {
+      const seed = hashPhysicsSeed(`${String(seedSource)}|${activeModelId}|vehicle-physics-v2`);
+      settings = createRandomVehicleSetup(baseConfig, seed);
+      writeVehicleSetupControls(settings);
+    }
+    if (!applyActiveVehicleSetup()) return false;
+    const appliedSetup = activePhysicsContext?.config?.setup || settings;
+    if (appliedSetup.physicsMode === "random") {
+      window.dispatchEvent(new CustomEvent("fp:physics-profile-applied", {
+        detail: {
+          mode: "random",
+          vehicleId: activeModelId,
+          randomSeed: appliedSetup.randomSeed,
+          settings: { ...appliedSetup }
+        }
+      }));
+    }
+    return true;
+  }
+  const vehicleSetupControlIds = [engineMapControl, hybridDeploymentControl, tyreCompoundControl,
+    frontTyrePressureControl, rearTyrePressureControl, suspensionPresetControl, differentialPresetControl]
+    .filter(Boolean);
+  for (const control of vehicleSetupControlIds) {
+    const apply = () => {
+      if (applyActiveVehicleSetup()) {
+        const statusNode = document.getElementById("carSetupStatus");
+        if (statusNode) statusNode.dataset.applied = "true";
+      }
+    };
+    control.addEventListener("change", apply);
+    if (control.type === "range") control.addEventListener("input", apply);
   }
   const smooth = (current, target, rate, dt) => current + (target - current) * (1 - Math.exp(-rate * dt));
   const STEERING_WHEEL_LIMIT = 360;
@@ -578,6 +750,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
   };
   let gear = 0;
   let engineRunning = false, engineStarting = false, engineStalled = false;
+  let engineLugging = false;
   let engineStartTimer = 0, engineStallTimer = 0;
   let engineStartRequiresClutch = false;
   let clutchPos = 0, clutchTarget = 0, clutchKey = false;
@@ -926,11 +1099,15 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       gear,
       engineRunning: engineRunning && !engineStalled,
       transmissionMode: authenticTransmissionMode ? "authentic" : "training",
+      engineMap: engineMapControl?.value || "road",
+      hybridDeploymentMode: hybridDeploymentControl?.value || "boost",
       vehicleSpeedMps: vehicleSpeed,
       drivenWheelAngularVelocityRadps: metrics.angularVelocityRadps,
       wheelRadiusM: metrics.wheelRadiusM,
       drivenWheelIndices: metrics.indices
     }, vehicleConfig, dt);
+
+    engineLugging = Boolean(powertrainResult.luggingSeverity > 0.32 && powertrainResult.stallRisk);
 
     if (enduranceActive) {
       advanceFuelState(enduranceState, dt, {
@@ -953,8 +1130,10 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       } else fuelStarvationTimerSeconds = 0;
     } else fuelStarvationTimerSeconds = 0;
     const engineHealthFactor = getCollisionDamageEffects(collisionDamageState).enginePowerScale;
-    requestedWheelDriveTorquesNm = powertrainResult.wheelTorqueNm.map(torque => torque * engineHealthFactor);
-    requestedDriveForceN = powertrainResult.driveForceN * engineHealthFactor;
+    const engineThermalScale = getEngineThermalPowerScale(engineThermalState, vehicleConfig);
+    const effectiveEnginePowerScale = engineHealthFactor * engineThermalScale;
+    requestedWheelDriveTorquesNm = powertrainResult.wheelTorqueNm.map(torque => torque * effectiveEnginePowerScale);
+    requestedDriveForceN = powertrainResult.driveForceN * effectiveEnginePowerScale;
     requestedBrakeForceN = Math.max(0, serviceBrakeForceN - powertrainResult.regenBrakeForceN);
     engineRPM = clamp(powertrainResult.engineRPM, 0, getRedlineRPM());
     if (engineThermalState) {
@@ -972,6 +1151,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
         engineStallTimer = 0;
         engineRunning = false;
         engineStalled = true;
+        engineLugging = false;
         engineStarting = false;
         engineStartTimer = 0;
         engineRPM = 0;
@@ -1187,8 +1367,6 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     (event) => {
       if ("PointerEvent" in window) return;
       for (const touch of event.changedTouches) {
-        const target = touch.target;
-        if (target && target.closest && target.closest("#startEngine, #startEngineDriveMode")) requestEngineStart();
         releaseTouchPointer(touch.identifier);
       }
     },
@@ -1383,6 +1561,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     engineRunning = false;
     engineStarting = false;
     engineStalled = false;
+    engineLugging = false;
     engineStartTimer = 0;
     engineStallTimer = 0;
     engineStartRequiresClutch = false;
@@ -1442,8 +1621,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     carSelector.disabled = true;
     loading.classList.remove("done", "failed");
     progressBar.style.width = "0%";
-    loadTitle.textContent = `Preparing ${info.title}
-…`;
+    loadTitle.textContent = `Preparing ${info.title}…`;
     loadSub.textContent = "Loading the car model from the assets/models folder and setting up its individual wheel assemblies.";
     removeLocalMultiplayerNameTag();
     if (carPivot) scene.remove(carPivot);
@@ -1457,8 +1635,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     resetForModelChange();
     try {
       progressBar.style.width = "100%";
-      loadTitle.textContent = `Loading ${info.title}
-…`;
+      loadTitle.textContent = `Loading ${info.title}…`;
       loadSub.textContent = "Preparing shared model geometry, materials, wheel rigs and cockpit systems.";
       const template = await getModelSceneTemplate(modelId);
       if (token !== modelLoadToken) return;
@@ -1492,7 +1669,8 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       setChase(true);
       activeModelId = modelId;
       syncVehicleSystemsButtons();
-      activePhysicsContext = createPhysicsVehicleContext(modelId, physicsConfigByModel[modelId]);
+      activePhysicsContext = createPhysicsVehicleContext(modelId, createVehicleSetupConfig(physicsConfigByModel[modelId], readVehicleSetupSettings()));
+      updateVehicleSetupStatus();
       initializeFourWheelPhysics(modelId);
       console.info("Active four-wheel physics selected:", activePhysicsContext.modelId, activePhysicsContext.systems);
       progressBar.style.width = "84%";
@@ -1503,10 +1681,8 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       carSelector.value = modelId;
       carTitle.textContent = info.title;
       document.getElementById("brandMark").textContent = modelId === "porsche992" ? "P" : "F";
-      canvas.setAttribute("aria-label", `Interactive 3D ${info.title}
- model`);
-      document.title = `${info.title}
- — 3D Inspector`;
+      canvas.setAttribute("aria-label", `Interactive 3D ${info.title} model`);
+      document.title = `${info.title} — 3D Inspector`;
       footerNote.textContent = info.footer;
       loaded = true;
       carSelector.disabled = false;
@@ -1522,31 +1698,82 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       carPivot = null;
       carTilt = null;
       wheelRig = [];
-      setFailure(error && error.message ? error.message : `The ${info.title}
- model could not be loaded.`);
+      setFailure(error && error.message ? error.message : `The ${info.title} model could not be loaded.`);
     }
   }
+  function createRacingSkyTexture() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1024;
+    canvas.height = 512;
+    const context = canvas.getContext("2d");
+    if (!context) return null;
+
+    const gradient = context.createLinearGradient(0, 0, 0, canvas.height);
+    gradient.addColorStop(0, "#4388ba");
+    gradient.addColorStop(0.22, "#76acd0");
+    gradient.addColorStop(0.39, "#b0ceda");
+    gradient.addColorStop(0.50, "#d2dfdc");
+    gradient.addColorStop(0.58, "#d9d9c8");
+    gradient.addColorStop(0.72, "#bbc6ad");
+    gradient.addColorStop(1, "#82977e");
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Soft, low-contrast cloud streaks make the sky feel open without adding
+    // meshes, particles, real-time lighting or post-processing passes.
+    let state = 0x4c3a91d7;
+    const random = () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (state >>> 0) / 0x100000000;
+    };
+    context.save();
+    context.filter = "blur(12px)";
+    for (let index = 0; index < 34; index += 1) {
+      const x = random() * canvas.width;
+      const y = 145 + random() * 120;
+      const width = 28 + random() * 135;
+      const height = 3 + random() * 10;
+      context.fillStyle = `rgba(255,255,255,${0.025 + random() * 0.055})`;
+      context.beginPath();
+      context.ellipse(x, y, width, height, (random() - 0.5) * 0.08, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.mapping = THREE.EquirectangularReflectionMapping;
+    texture.generateMipmaps = true;
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
   function setupRenderer() {
-    // Mobile MSAA can multiply the already expensive fill-rate cost of a 3D
-    // driving scene. Phones use a scaled drawing buffer and no default MSAA;
-    // desktop keeps antialiasing enabled.
-    const mobileRenderer = Boolean(window.matchMedia?.("(pointer: coarse)")?.matches) || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+    // Phone GPUs are tile based, so 4x MSAA is resolved in on-chip memory and is far cheaper
+    // than on desktop cards. It removes the shimmering edges on barricades, kerbs and road
+    // lines; the adaptive resolution scaler below still guards the frame rate.
     renderer = new THREE.WebGLRenderer(
       {
         canvas,
-        antialias: !mobileRenderer,
+        antialias: true,
         alpha: false,
         powerPreference: "high-performance"
       }
     );
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.65));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
     renderer.shadowMap.enabled = false;
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(1120288);
-    camera = new THREE.PerspectiveCamera(58, 1, 0.01, 2200);
+    racingSkyTexture = createRacingSkyTexture();
+    scene.background = new THREE.Color(0x111820);
+    scene.fog = null;
+    camera = new THREE.PerspectiveCamera(58, 1, 0.1, 2200);
     camera.up.set(0, 1, 0);
     const hemi = new THREE.HemisphereLight(13360383, 2106155, 2.05);
     scene.add(hemi);
@@ -1872,7 +2099,14 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       pitStopState = createPitStopState(pitLaneLayout);
       enduranceUiAccumulator = 0;
     }
-    if (shouldEnable) selectPitTyreCompound(enduranceState, options.compound);
+    const activeCompound = shouldEnable ? options.compound : (tyreCompoundControl?.value || vehicleConfig.tyres?.setupCompound || options.compound);
+    selectPitTyreCompound(enduranceState, activeCompound);
+    enduranceState.tyres.forEach((tyre, index) => {
+      const axle = index < 2 ? "front" : "rear";
+      tyre.compound = activeCompound;
+      tyre.coldPressureKPa = vehicleConfig.tyres.coldPressureKPa[axle];
+      tyre.targetHotPressureKPa = vehicleConfig.tyres.targetHotPressureKPa[axle];
+    });
     if (wasEnabled !== shouldEnable) renderEnduranceHUD();
     return shouldEnable;
   }
@@ -2068,10 +2302,10 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     vehicleWiperPivot = pivot;
     console.info("Porsche windshield wiper rig attached to a reversible animation pivot.");
   }
-  function updateVehicleWipers(timeMs = 0) {
+  function updateVehicleWipers(timeMs = 0, dt = 1 / 60) {
     if (!vehicleWiperPivot) return;
     const target = wipersEnabled ? Math.sin(timeMs * 0.0048) * 0.22 : 0;
-    vehicleWiperPivot.rotation.x = smooth(vehicleWiperPivot.rotation.x, target, wipersEnabled ? 12 : 5, 1 / 60);
+    vehicleWiperPivot.rotation.x = smooth(vehicleWiperPivot.rotation.x, target, wipersEnabled ? 12 : 5, clamp(dt, 0, 0.05));
   }
   function syncVehicleSystemsButtons() {
     if (headlightsButton) {
@@ -2275,7 +2509,9 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     spawnCarAtOrigin();
   }
   function initializeFourWheelPhysics(modelId) {
-    const config = physicsConfigByModel[modelId];
+    const config = activePhysicsContext?.modelId === modelId
+      ? activePhysicsContext.config
+      : physicsConfigByModel[modelId];
     if (!config || !carPivot || wheelRig.length !== 4) {
       throw new Error(`Four-wheel physics requires a valid config and four wheel-rig assemblies for ${modelId}.`);
     }
@@ -2308,7 +2544,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     engineVibrationPhase = 0;
     enduranceState = createEnduranceState(config, {
       enabled: false,
-      compound: enduranceTyreCompoundControl?.value || config.endurance?.defaultTyreCompound || "medium"
+      compound: tyreCompoundControl?.value || config.tyres?.setupCompound || enduranceTyreCompoundControl?.value || config.endurance?.defaultTyreCompound || "medium"
     });
     enduranceState.vehicleId = modelId;
     fuelStarvationTimerSeconds = 0;
@@ -2323,51 +2559,121 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     console.info("Four-wheel contact positions (vehicle-local metres):", wheelPhysicsLayout);
   }
 
+  // ---- Fast road-surface sampling -------------------------------------------------
+  // Tagged driveable meshes (road ribbon, gravel, kerbs, crossings, ground) are static,
+  // so they are indexed once into a 2D grid. Each wheel sample then tests only the few
+  // triangles in its own cell instead of raycasting the whole recursive scene.
+  let surfaceIndexEntries = [];
+  let surfaceFallbackMeshes = [];
+  let surfaceIndexSignature = { children: -1, rootUuid: null, rootChildren: -1 };
+  function invalidateSurfaceIndex() {
+    surfaceIndexSignature = { children: -1, rootUuid: null, rootChildren: -1 };
+  }
+  function surfaceIndexIsCurrent() {
+    const root = circuitMap?.root || null;
+    return surfaceIndexSignature.children === scene.children.length
+      && surfaceIndexSignature.rootUuid === (root?.uuid ?? null)
+      && surfaceIndexSignature.rootChildren === (root?.children?.length ?? -1);
+  }
+  function rebuildSurfaceIndex() {
+    const remoteGroups = new Set([...remoteCarViews.values()].map((view) => view.group));
+    const entries = [];
+    const fallback = [];
+    for (const top of scene.children) {
+      if (top === carPivot || remoteGroups.has(top)) continue;
+      const name = String(top.name || "").toLowerCase();
+      if (name.includes("remote-car") || name.includes("remotevehicle") || name.includes("player-car")) continue;
+      const index = new SurfaceHeightIndex();
+      top.updateWorldMatrix(true, true);
+      top.traverse((object) => {
+        if (!object.isMesh || !object.geometry?.attributes?.position) return;
+        const surface = findTrackSurfaceMetadata(object);
+        if (!surface) return;
+        if (object.isInstancedMesh || object.isSkinnedMesh || object.morphTargetInfluences?.length) {
+          fallback.push({ top, object });
+          return;
+        }
+        object.updateWorldMatrix(true, false);
+        index.addMesh({
+          positions: object.geometry.attributes.position.array,
+          index: object.geometry.index ? object.geometry.index.array : null,
+          matrix: object.matrixWorld.elements,
+          doubleSided: Array.isArray(object.material)
+            ? object.material.some((m) => m && m.side === THREE.DoubleSide)
+            : object.material?.side === THREE.DoubleSide,
+          surface
+        });
+      });
+      if (index.triCount > 0) entries.push({ top, index });
+    }
+    surfaceIndexEntries = entries;
+    surfaceFallbackMeshes = fallback;
+    const root = circuitMap?.root || null;
+    surfaceIndexSignature = {
+      children: scene.children.length,
+      rootUuid: root?.uuid ?? null,
+      rootChildren: root?.children?.length ?? -1
+    };
+  }
+  function sampleSurfaceAt(worldX, worldZ, minY, maxY, rayOriginY) {
+    let bestY = -Infinity;
+    let bestSurface = null;
+    for (const entry of surfaceIndexEntries) {
+      if (entry.top.visible === false) continue;
+      const hit = entry.index.sample(worldX, worldZ, minY, maxY);
+      if (hit && hit.y > bestY) { bestY = hit.y; bestSurface = hit.surface; }
+    }
+    if (surfaceFallbackMeshes.length) {
+      suspensionRayOrigin.set(worldX, rayOriginY, worldZ);
+      suspensionRaycaster.set(suspensionRayOrigin, suspensionRayDirection);
+      suspensionRaycaster.near = 0.02;
+      suspensionRaycaster.far = 3.8;
+      for (const { top, object } of surfaceFallbackMeshes) {
+        if (top.visible === false) continue;
+        const hits = suspensionRaycaster.intersectObject(object, false);
+        for (const hit of hits) {
+          if (hit.point.y <= maxY && hit.point.y >= minY && hit.point.y > bestY) {
+            bestY = hit.point.y;
+            bestSurface = findTrackSurfaceMetadata(hit.object);
+            break;
+          }
+        }
+      }
+    }
+    return bestSurface ? { y: bestY, surface: bestSurface } : null;
+  }
   function sampleSuspensionRoadHeights(physicsState) {
     if (!scene || wheelPhysicsLayout.length !== 4 || !physicsState) return suspensionRoadHeights;
-    // 40 Hz road sampling is sufficient for the 120 Hz suspension solver and
-    // avoids four scene raycasts on every fixed physics substep.
+    // 40 Hz road sampling is sufficient for the 120 Hz suspension solver.
     suspensionSurfaceSampleCounter++;
     if (suspensionSurfaceSampleCounter % 3 !== 0) return suspensionRoadHeights;
+    if (!surfaceIndexIsCurrent()) rebuildSurfaceIndex();
 
-    const remoteGroups = new Set([...remoteCarViews.values()].map((view) => view.group));
-    const worldObjects = scene.children.filter((object) => {
-      if (object === carPivot || remoteGroups.has(object) || object.visible === false) return false;
-      const name = String(object.name || "").toLowerCase();
-      return !name.includes("remote-car") && !name.includes("remotevehicle") && !name.includes("player-car");
-    });
     const heading = physicsState.headingRad;
     const forwardX = Math.sin(heading), forwardZ = Math.cos(heading);
     const rightX = Math.cos(heading), rightZ = -Math.sin(heading);
 
-    suspensionRoadHeights = wheelPhysicsLayout.map((wheel, index) => {
+    // A mesh participates only when its author explicitly tagged it as a driveable
+    // physics surface. Scenery, guardrails, signals and generic floor-like
+    // materials are not silently treated as asphalt.
+    const heights = new Array(4);
+    for (let index = 0; index < 4; index += 1) {
+      const wheel = wheelPhysicsLayout[index];
       const worldX = physicsState.positionM.x + forwardX * wheel.zM + rightX * wheel.xM;
       const worldZ = physicsState.positionM.z + forwardZ * wheel.zM + rightZ * wheel.xM;
       const wheelCentreY = physicsState.positionM.y + wheel.yM;
-      suspensionRayOrigin.set(worldX, wheelCentreY + 1.35, worldZ);
-      suspensionRaycaster.set(suspensionRayOrigin, suspensionRayDirection);
-      suspensionRaycaster.near = 0.02;
-      suspensionRaycaster.far = 3.8;
-      const intersections = suspensionRaycaster.intersectObjects(worldObjects, true);
-      // A mesh participates only when its author explicitly tagged it as a
-      // driveable physics surface. Scenery, guardrails, signals and generic
-      // floor-like materials are not silently treated as asphalt.
-      const hit = intersections.find((intersection) => {
-        if (!intersection.object?.isMesh) return false;
-        const surface = findTrackSurfaceMetadata(intersection.object);
-        return surface && intersection.point.y <= wheelCentreY + 0.22 && intersection.point.y >= wheelCentreY - 1.65;
-      });
-      const metadata = hit ? findTrackSurfaceMetadata(hit.object) : null;
-      wheelRoadSurfaceSamples[index] = {
-        surfaceType: metadata?.type || 'grass',
-        surfaceSource: metadata?.source || 'fallback-off-track-grass',
-        worldX,
-        worldZ,
-        sampleValid: Boolean(hit),
-        roadHeightM: hit ? hit.point.y : (suspensionRoadHeights[index] || 0)
-      };
-      return hit ? hit.point.y : (suspensionRoadHeights[index] || 0);
-    });
+      const hit = sampleSurfaceAt(worldX, worldZ, wheelCentreY - 1.65, wheelCentreY + 0.22, wheelCentreY + 1.35);
+      const previousHeight = suspensionRoadHeights[index] || 0;
+      const sample = wheelRoadSurfaceSamples[index] || (wheelRoadSurfaceSamples[index] = {});
+      sample.surfaceType = hit?.surface?.type || 'grass';
+      sample.surfaceSource = hit?.surface?.source || 'fallback-off-track-grass';
+      sample.worldX = worldX;
+      sample.worldZ = worldZ;
+      sample.sampleValid = Boolean(hit);
+      sample.roadHeightM = hit ? hit.y : previousHeight;
+      heights[index] = hit ? hit.y : previousHeight;
+    }
+    suspensionRoadHeights = heights;
     return suspensionRoadHeights;
   }
 
@@ -2644,8 +2950,7 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
         }
       );
     } catch (error) {
-      console.warn(`Could not prepare remote ${modelId}
- model:`, error);
+      console.warn(`Could not prepare remote ${modelId} model:`, error);
     } finally {
       if (pendingRemoteBuilds.get(userId) === modelId) pendingRemoteBuilds.delete(userId);
     }
@@ -3036,13 +3341,28 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       surfaceWorldX: wheelRoadSurfaceSamples[index]?.worldX ?? carPos.x,
       surfaceWorldZ: wheelRoadSurfaceSamples[index]?.worldZ ?? carPos.z
     }));
-    const rainControl = document.getElementById('rainIntensity');
-    const rearWingControl = document.getElementById('rearWingAdjustment');
-    const dryingControl = document.getElementById('weatherDrying');
+    // Slider/checkbox values change at human speed. Re-reading them from the DOM on
+    // every 120 Hz substep is wasted work, so sample them at most every 100 ms.
+    const environmentNow = performance.now();
+    if (environmentNow - environmentInputsReadAt > 100 || !environmentInputsCache) {
+      environmentInputsReadAt = environmentNow;
+      cachedEnvironmentControls ||= {
+        rain: document.getElementById('rainIntensity'),
+        wing: document.getElementById('rearWingAdjustment'),
+        drying: document.getElementById('weatherDrying')
+      };
+      const { rain, wing, drying } = cachedEnvironmentControls;
+      environmentInputsCache = {
+        rainIntensity: rain ? clamp(Number(rain.value) / 100, 0, 1) : 0,
+        rearWingAdjustment: wing ? clamp(Number(wing.value) / 100, 0, 1) : undefined,
+        dryingEnabled: drying ? drying.checked : true,
+        assist: readDriverAssistSettings()
+      };
+    }
     const environmentInputs = {
-      rainIntensity: rainControl ? clamp(Number(rainControl.value) / 100, 0, 1) : 0,
-      rearWingAdjustment: rearWingControl ? clamp(Number(rearWingControl.value) / 100, 0, 1) : undefined,
-      dryingEnabled: dryingControl ? dryingControl.checked : true,
+      rainIntensity: environmentInputsCache.rainIntensity,
+      rearWingAdjustment: environmentInputsCache.rearWingAdjustment,
+      dryingEnabled: environmentInputsCache.dryingEnabled,
       trackSeed: circuitMap?.seed ?? 0,
       wheelSurfaceSamples: wheelRoadSurfaceSamples
     };
@@ -3057,11 +3377,13 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
         brakeForceN: requestedBrakeForceN,
         brake: brake / 100,
         throttle: throttle / 100,
-        ...readDriverAssistSettings(),
+        ...environmentInputsCache.assist,
         ...environmentInputs,
-        tyreConditions: currentExperience === "open-world" && enduranceState?.enabled
-          ? getTyreConditionInputs(enduranceState, collisionDamageState.wheelDamage)
-          : null,
+        tyreConditions: getTyreConditionInputs(enduranceState, collisionDamageState.wheelDamage, {
+          includeWhenDisabled: true,
+          wheelStates: physicsState.wheels,
+          vehicleConfig: activePhysicsContext.config
+        }),
         enduranceEnabled: currentExperience === "open-world" && Boolean(enduranceState?.enabled),
         damageEffects,
         driveTorqueScaleApplied: clamp(Number(physicsState.assistState?.driveTorqueScale ?? 1), 0.1, 1)
@@ -3179,8 +3501,10 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
       stepCostMs: physicsStepCostMs
     });
     physicsTelemetryPublishAccumulator += dt;
-    if (physicsTelemetryPublishAccumulator >= 0.05) {
-      physicsTelemetryPublishAccumulator %= 0.05;
+    physicsTelemetryOverlayEl ||= document.getElementById('physicsTestingOverlay');
+    const telemetryInterval = physicsTelemetryOverlayEl && !physicsTelemetryOverlayEl.hidden ? 0.05 : 0.25;
+    if (physicsTelemetryPublishAccumulator >= telemetryInterval) {
+      physicsTelemetryPublishAccumulator %= telemetryInterval;
       const telemetry = createPhysicsTelemetrySnapshot({
         state: physicsState,
         powertrainState,
@@ -3332,53 +3656,76 @@ import { getKeyboardBindings, getBoundKeyCode, formatKeyboardCode } from "../ui/
     renderMultiplayerRoster();
     return true;
   }
+  // Write-through DOM caches: setting identical text/attributes still invalidates style
+  // and layout in some engines, so the HUD (refreshed 20x per second) only writes changes.
+  const domWriteCache = new WeakMap();
+  let clutchCaptionEl = null;
+  function domCacheFor(el) {
+    let entry = domWriteCache.get(el);
+    if (!entry) { entry = Object.create(null); domWriteCache.set(el, entry); }
+    return entry;
+  }
+  function setTextIfChanged(el, value) {
+    if (!el) return;
+    const next = String(value);
+    const cache = domCacheFor(el);
+    if (cache.text === next && el.isConnected) return;
+    cache.text = next;
+    el.textContent = next;
+  }
+  function setAttrIfChanged(el, name, value) {
+    if (!el) return;
+    const next = String(value);
+    const cache = domCacheFor(el);
+    const key = "a:" + name;
+    if (cache[key] === next) return;
+    cache[key] = next;
+    el.setAttribute(name, next);
+  }
+  function setStylePropIfChanged(el, name, value, direct = false) {
+    if (!el) return;
+    const next = String(value);
+    const cache = domCacheFor(el);
+    const key = "s:" + name;
+    if (cache[key] === next) return;
+    cache[key] = next;
+    if (direct) el.style[name] = next;
+    else el.style.setProperty(name, next);
+  }
   function renderControlUI() {
-    steeringWheel.style.transform = `rotate(${steeringAngle}
-deg)`;
-    steeringWheel.setAttribute("aria-valuenow", String(Math.round(steeringAngle)));
-    steerValue.textContent = `${Math.round(steeringAngle)}
-°`;
-    accelerator.style.setProperty("--throttle", `${throttle.toFixed(0)}
-%`);
+    setStylePropIfChanged(steeringWheel, "transform", `rotate(${steeringAngle.toFixed(1)}deg)`, true);
+    setAttrIfChanged(steeringWheel, "aria-valuenow", String(Math.round(steeringAngle)));
+    setTextIfChanged(steerValue, `${Math.round(steeringAngle)}°`);
+    setStylePropIfChanged(accelerator, "--throttle", `${throttle.toFixed(0)}%`);
     accelerator.classList.toggle("pressed", throttleTarget > 0);
-    accelerator.setAttribute("aria-pressed", throttleTarget > 0 ? "true" : "false");
-    throttleValue.textContent = `${Math.round(throttle)}
-%`;
-    brakePedal.style.setProperty("--brake", `${brake.toFixed(0)}
-%`);
+    setAttrIfChanged(accelerator, "aria-pressed", throttleTarget > 0 ? "true" : "false");
+    setTextIfChanged(throttleValue, `${Math.round(throttle)}%`);
+    setStylePropIfChanged(brakePedal, "--brake", `${brake.toFixed(0)}%`);
     brakePedal.classList.toggle("pressed", brakeTarget > 0);
-    brakePedal.setAttribute("aria-pressed", brakeTarget > 0 ? "true" : "false");
-    brakeValue.textContent = `${Math.round(brake)}
-%`;
+    setAttrIfChanged(brakePedal, "aria-pressed", brakeTarget > 0 ? "true" : "false");
+    setTextIfChanged(brakeValue, `${Math.round(brake)}%`);
     const speedKmh = Math.abs(vehicleSpeed) * 3.6;
-    speedValue.textContent = `${Math.round(speedKmh)}
- km/h`;
+    setTextIfChanged(speedValue, `${Math.round(speedKmh)} km/h`);
     updateDamageReadout();
-    rpmValue.textContent = engineStarting ? "STARTING" : engineStalled ? "STALLED" : engineRunning ? `${Math.round(engineRPM).toLocaleString()}
- RPM` : "ENGINE OFF";
-    rpmValue.style.color = engineStarting ? "#ffd08a" : engineStalled ? "#ff7777" : !engineRunning ? "#aeb9c8" : engineRPM > 8200 ? "#ff6b6b" : "#7ed8b3";
+    setTextIfChanged(rpmValue, engineStarting ? "STARTING" : engineStalled ? "STALLED" : engineRunning ? `${Math.round(engineRPM).toLocaleString()} RPM` : "ENGINE OFF");
+    setStylePropIfChanged(rpmValue, "color", engineStarting ? "#ffd08a" : engineStalled ? "#ff7777" : !engineRunning ? "#aeb9c8" : engineRPM > 8200 ? "#ff6b6b" : "#7ed8b3", true);
     const gl = gearLabel(gear);
-    gearValue.textContent = autoGear && gear > 0 ? "D" + gl : gl;
-    knobLabel.textContent = gl;
-    gearKnob.setAttribute("transform", `translate(${knob.x.toFixed(1)}
- ${knob.y.toFixed(1)}
-)`);
+    setTextIfChanged(gearValue, autoGear && gear > 0 ? "D" + gl : gl);
+    setTextIfChanged(knobLabel, gl);
+    setAttrIfChanged(gearKnob, "transform", `translate(${knob.x.toFixed(1)} ${knob.y.toFixed(1)})`);
     gearBox.classList.toggle("grind", grindTimer > 0);
     if (gearPod && gearPod.dataset.engineRunning !== String(engineRunning)) {
       gearPod.dataset.engineRunning = String(engineRunning);
     }
-    clutchPedal.style.setProperty("--clutch", `${clutchPos.toFixed(0)}
-%`);
+    setStylePropIfChanged(clutchPedal, "--clutch", `${clutchPos.toFixed(0)}%`);
     clutchPedal.classList.toggle("pressed", clutchTarget > 4);
-    clutchPedal.setAttribute("aria-pressed", clutchTarget > 4 ? "true" : "false");
-    clutchPedal.setAttribute("aria-label", "Press and hold clutch; slide finger upward to release gradually");
-    const clutchCaption = clutchPedal.closest(".pedal-column")?.querySelector(".control-caption");
+    setAttrIfChanged(clutchPedal, "aria-pressed", clutchTarget > 4 ? "true" : "false");
+    setAttrIfChanged(clutchPedal, "aria-label", "Press and hold clutch; slide finger upward to release gradually");
+    clutchCaptionEl ||= clutchPedal.closest(".pedal-column")?.querySelector(".control-caption") || null;
+    const clutchCaption = clutchCaptionEl;
     if (clutchCaption) clutchCaption.textContent = isTouchDevice ? "HOLD + SLIDE UP" : "CLUTCH";
-    clutchValue.textContent = `${Math.round(clutchPos)}
-%`;
-    distValue.textContent = odometer < 1e3 ? `${Math.round(odometer)}
- m` : `${(odometer / 1e3).toFixed(2)}
- km`;
+    setTextIfChanged(clutchValue, `${Math.round(clutchPos)}%`);
+    setTextIfChanged(distValue, odometer < 1e3 ? `${Math.round(odometer)} m` : `${(odometer / 1e3).toFixed(2)} km`);
     const engineStartKeyLabel = formatKeyboardCode(getBoundKeyCode("startEngine"));
     const clutchKeyLabel = formatKeyboardCode(getBoundKeyCode("clutch"));
     const engineStartHelp = gear === 0
@@ -3388,7 +3735,7 @@ deg)`;
     if (startEngineButton) {
       startEngineButton.title = engineStartHelp;
       startEngineButton.disabled = !loaded || engineStarting || engineRunning;
-      startEngineButton.textContent = engineButtonLabel;
+      setTextIfChanged(startEngineButton, engineButtonLabel);
       startEngineButton.classList.toggle("active", engineRunning);
     }
     if (startEngineDriveButton) {
@@ -3413,7 +3760,7 @@ deg)`;
       } else {
         startEngineDriveButton.title = engineStartHelp;
         startEngineDriveButton.disabled = !loaded || engineStarting || engineRunning;
-        startEngineDriveButton.textContent = engineButtonLabel;
+        setTextIfChanged(startEngineDriveButton, engineButtonLabel);
         startEngineDriveButton.classList.toggle("active", engineRunning);
         startEngineDriveButton.classList.remove("is-ready");
         startEngineDriveButton.hidden = engineRunning;
@@ -3428,7 +3775,7 @@ deg)`;
         : "STARTING ENGINE — KEEP THE GEARBOX IN NEUTRAL";
       driveMsg.className = "drive-msg show warn";
     } else if (engineStalled) {
-      driveMsg.textContent = isTouchDevice ? "ENGINE STALLED — HOLD CLUTCH + TAP RESTART ENGINE" : `ENGINE STALLED — HOLD ${clutchKeyLabel} + PRESS ${engineStartKeyLabel} / START ENGINE`;
+      driveMsg.textContent = (isTouchDevice ? "ENGINE STALLED — HOLD CLUTCH + TAP RESTART ENGINE" : `ENGINE STALLED — HOLD ${clutchKeyLabel} + PRESS ${engineStartKeyLabel} / START ENGINE`);
       driveMsg.className = "drive-msg show danger";
     } else if (!engineRunning) {
       driveMsg.textContent = gear === 0
@@ -3436,16 +3783,19 @@ deg)`;
         : `ENGINE OFF — HOLD ${clutchKeyLabel} + PRESS ${engineStartKeyLabel}`;
       driveMsg.className = "drive-msg show warn";
     } else if (grindTimer > 0) {
-      driveMsg.textContent = "PRESS CLUTCH FULLY TO SHIFT";
+      driveMsg.textContent = ("PRESS CLUTCH FULLY TO SHIFT");
+      driveMsg.className = "drive-msg show danger";
+    } else if (engineLugging && engineRunning && !autoGear) {
+      driveMsg.textContent = ("ENGINE LUGGING — DOWNSHIFT OR PRESS CLUTCH");
       driveMsg.className = "drive-msg show danger";
     } else if (!autoGear && gear === 0 && throttle > 25 && Math.abs(vehicleSpeed) < 0.5) {
-      driveMsg.textContent = "NEUTRAL — HOLD CLUTCH, SELECT GEAR 1, THEN RELEASE GRADUALLY + ACCEL";
+      driveMsg.textContent = ("NEUTRAL — HOLD CLUTCH, SELECT GEAR 1, THEN RELEASE GRADUALLY + ACCEL");
       driveMsg.className = "drive-msg show warn";
     } else driveMsg.className = "drive-msg";
     syncTransmissionModeUI();
   }
   function clutchIsCommanded() {
-    return clutchKey || autoClutch || Array.from(clutchPointers.values()).some((pointer) => pointer.target >= 85);
+    return clutchKey || autoClutch || clutchPos >= 45 || Array.from(clutchPointers.values()).some((pointer) => pointer.target >= 45);
   }
   function requestEngineStart() {
     if (engineRunning || engineStarting) return;
@@ -4127,17 +4477,13 @@ deg)`;
       };
       const selfRole = mpClient.isHost ? "HOST · YOU" : "YOU";
       const selfColor = /^#[0-9a-f]{6}$/i.test(selfProfile.color || "") ? selfProfile.color : "#ff4d5e";
-      rows.push(`<div class="mp-roster-item"><span class="mp-roster-driver"><i class="mp-driver-swatch" style="--driver-color:${selfColor}"></i><span><strong>${escapeMpText(selfProfile.name || "You")}
-</strong><br><small>${selfRole} · ${selfProfile.modelId === "porsche992" ? "Porsche 992 GT3 R" : "LaFerrari"}
-</small></span></span><small>${mpClient.gameStarted ? (selfProfile.ready === true ? "READY" : "NOT READY") : "CONNECTED"}</small></div>`);
+      rows.push(`<div class="mp-roster-item"><span class="mp-roster-driver"><i class="mp-driver-swatch" style="--driver-color:${selfColor}"></i><span><strong>${escapeMpText(selfProfile.name || "You")}</strong><br><small>${selfRole} · ${selfProfile.modelId === "porsche992" ? "Porsche 992 GT3 R" : "LaFerrari"}</small></span></span><small>${mpClient.gameStarted ? (selfProfile.ready === true ? "READY" : "NOT READY") : "CONNECTED"}</small></div>`);
     }
     for (const [userId, profile] of Object.entries(profiles)) {
       if (userId === mpClient.userId) continue;
       const isHostProfile = userId === mpClient.hostUserId;
       const driverColor = /^#[0-9a-f]{6}$/i.test(profile.color || "") ? profile.color : "#32d5ff";
-      rows.push(`<div class="mp-roster-item"><span class="mp-roster-driver"><i class="mp-driver-swatch" style="--driver-color:${driverColor}"></i><span><strong>${escapeMpText(profile.name || "Driver")}
-</strong><br><small>${isHostProfile ? "HOST" : "DRIVER"} · ${profile.modelId === "porsche992" ? "Porsche 992 GT3 R" : "LaFerrari"}
-</small></span></span><small>${mpClient.gameStarted ? (profile.ready === true ? "READY" : "NOT READY") : "CONNECTED"}</small></div>`);
+      rows.push(`<div class="mp-roster-item"><span class="mp-roster-driver"><i class="mp-driver-swatch" style="--driver-color:${driverColor}"></i><span><strong>${escapeMpText(profile.name || "Driver")}</strong><br><small>${isHostProfile ? "HOST" : "DRIVER"} · ${profile.modelId === "porsche992" ? "Porsche 992 GT3 R" : "LaFerrari"}</small></span></span><small>${mpClient.gameStarted ? (profile.ready === true ? "READY" : "NOT READY") : "CONNECTED"}</small></div>`);
     }
     const markup = rows.length ? rows.join("") : '<div class="mp-roster-empty">No other drivers connected.</div>';
     if (markup !== lastMultiplayerRosterMarkup) {
@@ -4250,31 +4596,55 @@ deg)`;
     const devicePixelRatio = Math.max(1, window.devicePixelRatio || 1);
     const coarsePointer = Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
     const mobileLike = coarsePointer || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
-    // Driving is fill-rate heavy on phones. A 1.2x buffer still looks sharp while
-    // rendering about 20% fewer pixels than 1.35x and far fewer than native DPR.
-    const cap = driveMode ? mobileLike ? 1.2 : 1.45 : mobileLike ? 1.35 : 1.65;
+    // Sharp by default, adaptive under load: the drawing buffer starts at a high ratio and
+    // updateAdaptiveRenderScale() lowers it only when frames actually get slow.
+    const cap = driveMode ? mobileLike ? 1.75 : 2 : mobileLike ? 1.5 : 1.75;
     renderPixelRatioCap = Math.min(devicePixelRatio, cap);
-    renderPixelRatioFloor = Math.min(renderPixelRatioCap, mobileLike ? 0.85 : 1);
+    renderPixelRatioFloor = Math.min(renderPixelRatioCap, mobileLike ? 1 : 1.15);
     const pixelRatio = renderPixelRatioCap;
     if (Math.abs(renderer.getPixelRatio() - pixelRatio) > 0.01) renderer.setPixelRatio(pixelRatio);
     if (camera) {
-      camera.far = driveMode ? 1350 : 2500;
+      camera.far = driveMode ? DRIVE_CAMERA_FAR_M : 2500;
+      // A larger near plane multiplies depth-buffer precision ~3x for the whole road, which
+      // stops distant surfaces/barricade feet from shimmering (z-fighting). The cockpit camera
+      // sets its own tiny near plane and is restored here only when it is not active.
+      if (!(cockpit && cockpit.active)) camera.near = driveMode ? DRIVE_CAMERA_NEAR_M : 0.1;
       camera.updateProjectionMatrix();
+    }
+    // Use the open-air sky and a light atmospheric fade only while driving.
+    // The menu keeps its original dark studio backdrop and no fog.
+    if (scene) {
+      if (driveMode) {
+        scene.background = racingSkyTexture || new THREE.Color(0x9cbfce);
+        scene.fog = new THREE.Fog(0xcbd9d5, DRIVE_FOG_NEAR_M, DRIVE_FOG_FAR_M);
+      } else {
+        scene.background = new THREE.Color(0x111820);
+        scene.fog = null;
+      }
     }
     frameTimeEmaMs = 16.7;
     lastPerformanceScaleAt = 0;
   }
+  let lastResolutionDropAt = 0;
   function updateAdaptiveRenderScale(time, frameDeltaMs) {
     if (!renderer || currentExperience === "menu" || trackComponentsViewerActive) return;
-    const sample = Math.min(60, Math.max(8, frameDeltaMs));
+    const sample = Math.min(60, Math.max(4, frameDeltaMs));
     frameTimeEmaMs += (sample - frameTimeEmaMs) * 0.08;
-    if (time - lastPerformanceScaleAt < 2400) return;
+    if (time - lastPerformanceScaleAt < 1200) return;
     lastPerformanceScaleAt = time;
     const current = renderer.getPixelRatio();
     let next = current;
-    if (frameTimeEmaMs > 22.5 && current > renderPixelRatioFloor + 0.015) {
-      next = Math.max(renderPixelRatioFloor, current - 0.1);
-    } else if (frameTimeEmaMs < 15.8 && current < renderPixelRatioCap - 0.015) {
+    if (frameTimeEmaMs > 19.5 && current > renderPixelRatioFloor + 0.015) {
+      // Slow frames: drop resolution quickly.
+      next = Math.max(renderPixelRatioFloor, current - 0.12);
+      lastResolutionDropAt = time;
+    } else if (
+      // A 60 Hz display is vsync-limited to ~16.7 ms, so "fast" must include that value.
+      // Recovery waits 10 s after the last drop so resolution does not ping-pong.
+      frameTimeEmaMs < 17.6 &&
+      time - lastResolutionDropAt > 10000 &&
+      current < renderPixelRatioCap - 0.015
+    ) {
       next = Math.min(renderPixelRatioCap, current + 0.05);
     }
     if (Math.abs(next - current) >= 0.04) {
@@ -4373,6 +4743,7 @@ deg)`;
   }
   function setActiveGeneratedCircuitMap(generatedMap) {
     removeSoloAiOpponents();
+    invalidateSurfaceIndex();
     if (!generatedMap?.root || generatedMap.generated !== true) {
       throw new Error("The generated circuit could not be activated.");
     }
@@ -4750,6 +5121,7 @@ deg)`;
     if (mode === "free-drive") {
       circuitMap?.setTrafficLightState?.("off");
       if (soloRaceStatus) soloRaceStatus.textContent = "FREE DRIVE";
+      showPhysicsProfileToast();
       return;
     }
     circuitMap?.setTrafficLightState?.("red");
@@ -4766,6 +5138,7 @@ deg)`;
     if (raceStartTitle) raceStartTitle.textContent = phase === "red" ? "RED LIGHT" : phase === "yellow" ? "YELLOW LIGHT" : "GREEN LIGHT";
     if (raceStartSubtitle) raceStartSubtitle.textContent = phase === "red" ? "3 · HOLD YOUR POSITION" : phase === "yellow" ? "2 · GET READY" : "1 · GO!";
     if (phase === "green" && soloRaceSession.phase === "countdown") {
+      showPhysicsProfileToast();
       startSoloRaceSession(soloRaceSession, performance.now());
       startAiRaceField(soloAiField);
       soloRaceGridLocked = false;
@@ -4966,6 +5339,7 @@ deg)`;
         setActiveGeneratedCircuitMap(generatedMap);
         if (soloTrackSeedControl) soloTrackSeedControl.value = String(generatedMap.seed);
         setWorldLoading(96, "Placing your car…", "Aligning the vehicle with the generated circuit start position.");
+        applySessionVehiclePhysicsSetup(`solo:${generatedMap.seed ?? "track"}:${Date.now()}`);
         resetCar();
         setChase(true);
         publishTrackPlayerPosition();
@@ -5405,6 +5779,7 @@ deg)`;
       return;
     }
     if (phase === "green") {
+      showPhysicsProfileToast();
       multiplayerGreenShownAt = performance.now();
       if (raceStartTitle) raceStartTitle.textContent = "GREEN LIGHT";
       if (raceStartSubtitle) raceStartSubtitle.textContent = "1 · GO!";
@@ -5492,6 +5867,11 @@ deg)`;
     if (currentExperience !== "multiplayer" || !mpClient?.room || multiplayerCountdownActive || multiplayerRaceStarted) return;
     multiplayerStartInProgress = true;
     try {
+      // Apply the selected Custom / Random vehicle setup at the official
+      // session start, not merely when the player first joins the lobby.
+      // The room code yields the same deterministic Random profile for peers
+      // choosing the same vehicle in this room.
+      applySessionVehiclePhysicsSetup(`multiplayer:${mpRoomCode?.value || mpClient.room?.code || "room"}`);
       multiplayerRaceLapCount = Math.max(1, Math.min(20, Math.round(Number(config.laps || multiplayerRaceLapCount || 3))));
       captureMultiplayerRaceParticipants(config.participants || []);
       multiplayerGridLocked = true;
@@ -5904,14 +6284,43 @@ deg)`;
       if (event.key === "Enter") mpPlayerNameInput.blur();
     });
   }
-  startEngineButton.addEventListener("click", requestEngineStart);
-  startEngineDriveButton.addEventListener("click", () => {
+  // Mobile browsers can cancel one touch pointer when a second finger presses
+  // a button with a different touch-action. Handle the start/ready action on
+  // the button's own touch pointer-down, while the clutch pointer is still held.
+  // The click fallback remains for mouse, keyboard activation and older browsers.
+  let lastMobileStartActionAt = 0;
+  function performStartEngineDriveAction() {
     if (isMultiplayerGridPreparation() && engineRunning && !engineStarting && !engineStalled) {
       toggleLocalMultiplayerReady();
       renderControlUI();
       return;
     }
     requestEngineStart();
+  }
+  function bindMobileStartAction(button, action) {
+    if (!button) return;
+    button.addEventListener("pointerdown", (event) => {
+      if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
+      event.preventDefault();
+      lastMobileStartActionAt = performance.now();
+      action();
+    }, { passive: false });
+    button.addEventListener("touchstart", (event) => {
+      if ("PointerEvent" in window) return;
+      event.preventDefault();
+      lastMobileStartActionAt = performance.now();
+      action();
+    }, { passive: false });
+  }
+  bindMobileStartAction(startEngineButton, requestEngineStart);
+  bindMobileStartAction(startEngineDriveButton, performStartEngineDriveAction);
+  startEngineButton.addEventListener("click", () => {
+    if (performance.now() - lastMobileStartActionAt < 800) return;
+    requestEngineStart();
+  });
+  startEngineDriveButton.addEventListener("click", () => {
+    if (performance.now() - lastMobileStartActionAt < 800) return;
+    performStartEngineDriveAction();
   });
   document.querySelectorAll("[data-game-mode]").forEach((button) => button.addEventListener("click", () => {
     if (currentExperience !== "menu") return;
@@ -6954,7 +7363,7 @@ deg)`;
         for (const entry of cockpit.occlusionMeshes || []) entry.object.visible = entry.visible;
       }
       orbit.enabled = true;
-      camera.near = 0.1;
+      camera.near = currentExperience === "menu" ? 0.1 : DRIVE_CAMERA_NEAR_M;
       camera.up.set(0, 1, 0);
       camera.fov = 45;
       camera.updateProjectionMatrix();
@@ -7230,7 +7639,7 @@ deg)`;
 
     SND.update(renderDt, fourWheelPhysicsState, powertrainState, activePhysicsContext?.config, engineThermalState);
     updateVehicleLighting();
-    updateVehicleWipers(time);
+    updateVehicleWipers(time, renderDt);
     updateScreenShake(renderDt, time);
     updateDamageVisuals(time);
     const wheelAngularVelocity = fourWheelPhysicsState?.wheels?.length
@@ -7709,27 +8118,34 @@ deg)`;
       resize();
       window.addEventListener("resize", resize);
       requestAnimationFrame(animate);
-      loadTitle.textContent = "Preparing generated circuit…";
-      loadSub.textContent = "Building the default 5 km racing circuit from modular road sections…";
-      const initialGeneratedMap = await createRandomCircuitMap(scene, THREE, 5, {
-        onProgress: ({ phase, completed, total, message }) => {
-          if (phase === "assets") {
-            loadTitle.textContent = "Loading modular track assets…";
-            loadSub.textContent = message;
-          } else if (phase === "building") {
-            const ratio = total ? completed / total : 1;
-            progressBar.style.width = `${Math.round(8 + ratio * 76)}%`;
-            loadTitle.textContent = "Generating 5 km circuit…";
-            loadSub.textContent = message;
-          } else if (phase === "ready") {
-            progressBar.style.width = "92%";
-            loadTitle.textContent = "Circuit ready";
-            loadSub.textContent = message;
+      // The interface imports this module only after the player presses Start and
+      // describes the session in window.__fpLaunchPlan. Solo and multiplayer both
+      // build their own circuit for the chosen settings later, so the placeholder
+      // 5 km circuit is skipped and only the selected car is loaded here.
+      const launchPlan = window.__fpLaunchPlan || null;
+      if (!launchPlan?.deferCircuit) {
+        loadTitle.textContent = "Preparing generated circuit…";
+        loadSub.textContent = "Building the default 5 km racing circuit from modular road sections…";
+        const initialGeneratedMap = await createRandomCircuitMap(scene, THREE, 5, {
+          onProgress: ({ phase, completed, total, message }) => {
+            if (phase === "assets") {
+              loadTitle.textContent = "Loading modular track assets…";
+              loadSub.textContent = message;
+            } else if (phase === "building") {
+              const ratio = total ? completed / total : 1;
+              progressBar.style.width = `${Math.round(8 + ratio * 76)}%`;
+              loadTitle.textContent = "Generating 5 km circuit…";
+              loadSub.textContent = message;
+            } else if (phase === "ready") {
+              progressBar.style.width = "92%";
+              loadTitle.textContent = "Circuit ready";
+              loadSub.textContent = message;
+            }
           }
-        }
-      });
-      setActiveGeneratedCircuitMap(initialGeneratedMap);
-      await loadCarModel("laferrari");
+        });
+        setActiveGeneratedCircuitMap(initialGeneratedMap);
+      }
+      await loadCarModel(MODEL_INFO[launchPlan?.carId] ? launchPlan.carId : "laferrari");
       syncRemoteProfiles(
         mpClient?.getProfiles?.() || {},
         mpClient?.userId

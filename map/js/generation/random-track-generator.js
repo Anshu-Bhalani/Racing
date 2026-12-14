@@ -1,4 +1,5 @@
 import { createTrackComponent, attachTrackComponentAfter } from '../rendering/track-components.js';
+import { createTrackVisualEnhancements } from '../rendering/track-visual-enhancements.js';
 import { registerTrackComponentCollision } from '../core/track-component-collision.js';
 import { createTrackSurfaceMetadata } from '../core/track-surface-metadata.js';
 import { createRandomTrackPlan, hashRandomTrackPlan } from './random-track-layout.js';
@@ -15,13 +16,21 @@ const PANEL_LINE_OFFSET = TRACK_COMPONENT_PRESETS.roadWidth / 2
   + TRACK_COMPONENT_PRESETS.guardrailClearance;
 
 function makeGrassTexture(THREE) {
+  // A single small, tileable texture gives the broad infield visible natural
+  // variation without adding grass meshes or extra draw calls.
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
+  canvas.width = 512;
+  canvas.height = 512;
   const context = canvas.getContext('2d');
   if (!context) return null;
-  context.fillStyle = '#436640';
-  context.fillRect(0, 0, canvas.width, canvas.height);
+
+  const base = context.createLinearGradient(0, 0, 512, 512);
+  base.addColorStop(0, '#3b5e38');
+  base.addColorStop(0.48, '#4c6d3e');
+  base.addColorStop(1, '#365633');
+  context.fillStyle = base;
+  context.fillRect(0, 0, 512, 512);
+
   let state = 0x62a9d31f;
   const random = () => {
     state ^= state << 13;
@@ -29,15 +38,50 @@ function makeGrassTexture(THREE) {
     state ^= state << 5;
     return (state >>> 0) / 0x100000000;
   };
-  for (let i = 0; i < 8200; i += 1) {
-    const light = random() > 0.5;
-    const alpha = 0.06 + random() * 0.18;
-    context.fillStyle = light
-      ? `rgba(145,178,96,${alpha})`
-      : `rgba(20,52,28,${alpha})`;
-    const size = 1 + random() * 2.2;
-    context.fillRect(random() * 256, random() * 256, size, size * (0.6 + random()));
+
+  // Broad colour patches prevent the ground from reading as a flat repeated
+  // green plane. They are painted once into the texture, not rendered as meshes.
+  for (let index = 0; index < 520; index += 1) {
+    const x = random() * 512;
+    const y = random() * 512;
+    const radius = 4 + random() * 26;
+    const gradient = context.createRadialGradient(x, y, 0, x, y, radius);
+    const tint = random();
+    const inner = tint > 0.58 ? 'rgba(139,157,83,0.18)' : 'rgba(22,48,27,0.16)';
+    gradient.addColorStop(0, inner);
+    gradient.addColorStop(1, 'rgba(48,79,42,0)');
+    context.fillStyle = gradient;
+    context.beginPath();
+    context.arc(x, y, radius, 0, Math.PI * 2);
+    context.fill();
   }
+
+  // Fine blades and soil flecks supply close-range texture; the modest count
+  // keeps texture generation quick even on mobile devices.
+  for (let index = 0; index < 5600; index += 1) {
+    const x = random() * 512;
+    const y = random() * 512;
+    const length = 1.5 + random() * 5.5;
+    const angle = (random() - 0.5) * 1.1;
+    const light = random();
+    context.strokeStyle = light > 0.72
+      ? `rgba(177,181,105,${0.07 + random() * 0.12})`
+      : `rgba(15,39,23,${0.06 + random() * 0.12})`;
+    context.lineWidth = 0.45 + random() * 0.8;
+    context.beginPath();
+    context.moveTo(x, y);
+    context.lineTo(x + Math.sin(angle) * length, y - Math.cos(angle) * length);
+    context.stroke();
+  }
+  for (let index = 0; index < 3200; index += 1) {
+    const value = random();
+    context.fillStyle = value > 0.5
+      ? `rgba(184,166,111,${0.025 + random() * 0.075})`
+      : `rgba(12,33,21,${0.025 + random() * 0.075})`;
+    const size = 0.6 + random() * 1.8;
+    context.fillRect(random() * 512, random() * 512, size, size);
+  }
+
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
@@ -68,7 +112,7 @@ function addGround(THREE, root, points) {
   const width = Math.max(1500, maxX - minX + 1400);
   const depth = Math.max(1500, maxZ - minZ + 1400);
   const texture = makeGrassTexture(THREE);
-  if (texture) texture.repeat.set(width / 24, depth / 24);
+  if (texture) texture.repeat.set(width / 36, depth / 36);
   const material = new THREE.MeshStandardMaterial({
     map: texture || null,
     color: texture ? 0xffffff : 0x436640,
@@ -193,6 +237,7 @@ export async function createRandomCircuitMap(scene, THREE, lengthKm, { onProgres
   const components = [];
   let collisionUnregister = null;
   let groundResources = null;
+  let trackVisualResources = null;
   let disposed = false;
 
   const report = (phase, completed, total, message) => {
@@ -268,6 +313,10 @@ export async function createRandomCircuitMap(scene, THREE, lengthKm, { onProgres
     }
 
     groundResources = addGround(THREE, mapRoot, centerline);
+    // Paint is batched once for the entire route: continuous white edge lines
+    // and red/white kerbs on actual corner sections add detail at two draw calls.
+    trackVisualResources = createTrackVisualEnhancements(THREE, roadAlignment, corners);
+    mapRoot.add(trackVisualResources.group);
     mapRoot.updateMatrixWorld(true);
     const worldColliders = components.flatMap(component => component.getWorldColliders());
     collisionUnregister = registerTrackComponentCollision({ getWorldColliders: () => worldColliders });
@@ -333,6 +382,8 @@ export async function createRandomCircuitMap(scene, THREE, lengthKm, { onProgres
         collisionUnregister = null;
         for (const component of components) component.dispose();
         components.length = 0;
+        trackVisualResources?.dispose();
+        trackVisualResources = null;
         scene.remove(mapRoot);
         disposeGroundResources(groundResources);
       },
@@ -343,6 +394,8 @@ export async function createRandomCircuitMap(scene, THREE, lengthKm, { onProgres
   } catch (error) {
     collisionUnregister?.();
     for (const component of components) component.dispose();
+    trackVisualResources?.dispose();
+    trackVisualResources = null;
     scene.remove(mapRoot);
     disposeGroundResources(groundResources);
     throw error;

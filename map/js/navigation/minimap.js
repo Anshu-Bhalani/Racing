@@ -172,10 +172,19 @@ export function northOnDial(heading) {
 /** Unit vector pointing to the OUTSIDE of a bend at a route point (right normal is (-tz, tx)). */
 
 /** Nearest point on the route: segment index, distance along the lap `s`, lateral distance, tangent. */
-export function locateOnRoute(geometry, x, z) {
-  const { points, cumulative } = geometry;
-  let best = null;
-  for (let i = 0; i < points.length - 1; i += 1) {
+const LOCATE_WINDOW = 48;
+
+function windowRanges(center, count) {
+  const from = center - LOCATE_WINDOW, to = center + LOCATE_WINDOW;
+  if (from >= 0 && to <= count) return [[from, to]];
+  const ranges = [[Math.max(0, from), Math.min(count, to)]];
+  if (from < 0) ranges.push([Math.max(0, count + from), count]);
+  if (to > count) ranges.push([0, Math.min(count, to - count)]);
+  return ranges;
+}
+
+function scanSegments(points, x, z, from, to, best) {
+  for (let i = from; i < to; i += 1) {
     const a = points[i];
     const b = points[i + 1];
     const dx = b.x - a.x;
@@ -188,6 +197,29 @@ export function locateOnRoute(geometry, x, z) {
     const d2 = (x - px) ** 2 + (z - pz) ** 2;
     if (!best || d2 < best.d2) best = { index: i, t, d2, px, pz };
   }
+  return best;
+}
+
+/**
+ * @param {object} [hintRef] Optional caller-owned `{ index }` cache. Only callers that track ONE
+ *   moving object (e.g. the mini-map following the player) should pass it; without it the
+ *   behaviour is the original exhaustive nearest-segment search.
+ */
+export function locateOnRoute(geometry, x, z, hintRef = null) {
+  const { points, cumulative } = geometry;
+  const segmentCount = points.length - 1;
+  let best = null;
+  // The car moves a few metres between redraws, so search a window around the previous
+  // match first. Fall back to the full scan if the car teleported (reset, respawn) or
+  // drifted far from the cached segment. This turns an O(N) scan into O(1) per redraw.
+  const hint = hintRef ? hintRef.index : undefined;
+  if (Number.isInteger(hint) && hint >= 0 && hint < segmentCount && segmentCount > LOCATE_WINDOW * 3) {
+    const roadLimit = Math.max(25, (Number(geometry.roadWidth) || 12) * 2.5);
+    for (const [from, to] of windowRanges(hint, segmentCount)) best = scanSegments(points, x, z, from, to, best);
+    if (best && best.d2 > roadLimit * roadLimit) best = null;
+  }
+  if (!best) best = scanSegments(points, x, z, 0, segmentCount, null);
+  if (best && hintRef) hintRef.index = best.index;
   if (!best) best = { index: 0, t: 0, d2: 0, px: points[0].x, pz: points[0].z };
   const a = points[best.index];
   const b = points[best.index + 1] || a;
@@ -441,7 +473,7 @@ function drawDial(canvas, state, rivals) {
     const scale = R / state.viewMeters;
     const project = point => projectLocalPoint(point, current, heading, scale, width, height, playerY / height);
 
-    located = locateOnRoute(geometry, current.x, current.z);
+    located = locateOnRoute(geometry, current.x, current.z, (state.locateHint ||= { index: -1 }));
     upcoming = nextCorner(geometry, located.s);
     const roadPixels = clamp(geometry.roadWidth * scale, 8, 24);
     drawDialRoute(context, routeAhead(geometry, located, 650), project, Math.max(4, roadPixels * 0.5), playerY, cy - R);

@@ -33,15 +33,13 @@ function prepareWheelRig(root, status) {
     const discGroup = root.getObjectByName(`DISC_${spec.suffix}`.trim());
     const caliperGroup = root.getObjectByName(`SUSP_${spec.suffix}`.trim());
     if (!wheelGroup) {
-      console.warn(`Porsche wheel node WHEEL_${spec.suffix}
- was not found.`);
+      console.warn(`Porsche wheel node WHEEL_${spec.suffix} was not found.`);
       continue;
     }
     wheelGroup.updateWorldMatrix(true, true);
     const bounds = new THREE.Box3().setFromObject(wheelGroup);
     if (bounds.isEmpty()) {
-      console.warn(`Porsche wheel WHEEL_${spec.suffix}
- has no measurable geometry.`);
+      console.warn(`Porsche wheel WHEEL_${spec.suffix} has no measurable geometry.`);
       continue;
     }
     const centreWorld = bounds.getCenter(new THREE.Vector3());
@@ -74,17 +72,14 @@ function prepareWheelRig(root, status) {
   };
   for (const record of records) {
     const mount = new THREE.Group();
-    mount.name = `Porsche_WHEEL_${record.suffix}
-_mount`;
+    mount.name = `Porsche_WHEEL_${record.suffix}_mount`;
     mount.position.copy(record.centreInRoot);
     root.add(mount);
     const steerPivot = new THREE.Group();
-    steerPivot.name = `Porsche_WHEEL_${record.suffix}
-_steerPivot`;
+    steerPivot.name = `Porsche_WHEEL_${record.suffix}_steerPivot`;
     mount.add(steerPivot);
     const spinPivot = new THREE.Group();
-    spinPivot.name = `Porsche_WHEEL_${record.suffix}
-_spinPivot`;
+    spinPivot.name = `Porsche_WHEEL_${record.suffix}_spinPivot`;
     steerPivot.add(spinPivot);
     root.updateMatrixWorld(true);
     const wheelLinked = preserveWorldParenting(record.wheelGroup, spinPivot, record.wheelWorld);
@@ -93,8 +88,7 @@ _spinPivot`;
     wheelRig.push(
       {
         suffix: record.suffix,
-        name: `WHEEL_${record.suffix}
-`,
+        name: `WHEEL_${record.suffix}`,
         front: record.front,
         mount,
         steerPivot,
@@ -116,11 +110,7 @@ _spinPivot`;
   const rotorCount = wheelRig.filter((w) => w.brakeRotor && w.rotorLinked).length;
   const caliperCount = wheelRig.filter((w) => w.caliperGroup && w.caliperLinked).length;
   const frontSteered = wheelRig.filter((w) => w.front && w.wheelLinked && w.caliperLinked).length;
-  status.textContent = `Wheels ${wheelCount}
-/4 · brake discs ${rotorCount}
-/4 · calipers ${caliperCount}
-/4` + (frontSteered === 2 ? " · front steering linked" : ` · front steering ${frontSteered}
-/2`);
+  status.textContent = `Wheels ${wheelCount}/4 · brake discs ${rotorCount}/4 · calipers ${caliperCount}/4` + (frontSteered === 2 ? " · front steering linked" : ` · front steering ${frontSteered}/2`);
   console.info(
     "Porsche 992 GT3 R wheel rig diagnostics:",
     {
@@ -130,10 +120,8 @@ _spinPivot`;
       frontSteered,
       wheels: wheelRig.map((w) => ({
         wheel: w.name,
-        rotor: `DISC_${w.suffix}
-`,
-        caliper: `SUSP_${w.suffix}
-`,
+        rotor: `DISC_${w.suffix}`,
+        caliper: `SUSP_${w.suffix}`,
         wheelLinked: w.wheelLinked,
         rotorLinked: w.rotorLinked,
         caliperLinked: w.caliperLinked

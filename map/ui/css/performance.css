@@ -1,0 +1,21 @@
+/* ==========================================================================
+   performance.css — loaded last
+   While driving, the 3D canvas changes every frame. backdrop-filter blur on
+   panels above it forces a re-blur of the live canvas each frame, which is a
+   major cause of mobile frame-time spikes. Use flat, slightly more opaque
+   panels instead.
+   ========================================================================== */
+.app.driving-mode {
+  --glass: none;
+  --surface: rgba(17, 20, 28, .88);
+}
+.app.driving-mode *,
+.app.driving-mode *::before,
+.app.driving-mode *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+.app.driving-mode .pod,
+.app.driving-mode .cluster { background: rgba(12, 15, 21, .86); }
+.app.driving-mode .camera-reset-button { background: rgba(12, 15, 21, .86); }
+.app.driving-mode .scrim { background: rgba(0, 0, 0, .7); }

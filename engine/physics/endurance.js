@@ -123,18 +123,36 @@ export function selectPitTyreCompound(state, compoundId) {
 }
 
 /** Return the current per-wheel condition consumed by the force-based tyre solver. */
-export function getTyreConditionInputs(state, wheelDamage = null) {
-  if (!state?.enabled) return null;
-  return state.tyres.map((tyre, index) => ({
-    compound: tyre.compound,
-    wearFraction: clamp(finite(tyre.wearFraction), 0, 1),
-    damageFraction: clamp(Math.max(finite(tyre.damageFraction), finite(wheelDamage?.tyres?.[index]) / 100), 0, 1),
-    temperatureC: finite(tyre.temperatureC, 25),
-    coldPressureKPa: finite(tyre.coldPressureKPa, 205),
-    pressureKPa: finite(tyre.pressureKPa, tyre.coldPressureKPa),
-    targetHotPressureKPa: finite(tyre.targetHotPressureKPa, 225),
-    enabled: true
-  }));
+export function getTyreConditionInputs(state, wheelDamage = null, options = {}) {
+  const includeWhenDisabled = options?.includeWhenDisabled === true;
+  if (!state || !Array.isArray(state.tyres) || (!state.enabled && !includeWhenDisabled)) return null;
+  const vehicleConfig = options?.vehicleConfig || {};
+  const ambientC = finite(vehicleConfig.tyres?.thermal?.ambientTemperatureC, 25);
+  const pressureTemperatureRatio = clamp(finite(vehicleConfig.endurance?.tyres?.pressureTemperatureRatio, 0.42), 0.05, 1);
+  const ambientK = ambientC + 273.15;
+  const atmosphereKPa = 101.325;
+  return state.tyres.map((tyre, index) => {
+    const wheelTemperatureC = finite(options?.wheelStates?.[index]?.tyreTemperatureC, finite(tyre.temperatureC, ambientC));
+    const coldPressureKPa = finite(tyre.coldPressureKPa, 205);
+    const targetHotPressureKPa = finite(tyre.targetHotPressureKPa, 225);
+    // Even with endurance wear/fuel disabled, the selected tyre compound and
+    // cold pressure remain real setup variables. Temperature growth is
+    // estimated from ideal-gas pressure and the same configured thermal ratio.
+    const gasTemperatureC = ambientC + (wheelTemperatureC - ambientC) * pressureTemperatureRatio;
+    const actualPressureKPa = state.enabled
+      ? finite(tyre.pressureKPa, coldPressureKPa)
+      : clamp((coldPressureKPa + atmosphereKPa) * ((gasTemperatureC + 273.15) / ambientK) - atmosphereKPa, 100, 360);
+    return {
+      compound: tyre.compound || state.selectedCompound || 'medium',
+      wearFraction: state.enabled ? clamp(finite(tyre.wearFraction), 0, 1) : 0,
+      damageFraction: clamp(Math.max(finite(tyre.damageFraction), finite(wheelDamage?.tyres?.[index]) / 100), 0, 1),
+      temperatureC: wheelTemperatureC,
+      coldPressureKPa,
+      pressureKPa: actualPressureKPa,
+      targetHotPressureKPa,
+      enabled: true
+    };
+  });
 }
 
 /** Consume fuel from measured combustion power, not a speed-based drain. */
