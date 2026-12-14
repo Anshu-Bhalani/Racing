@@ -289,7 +289,7 @@ export function stepVehicleDynamics(state, inputs, vehicleConfig, dtSeconds) {
       brakeTorqueNm: brakeResult.wheelBrakeTorqueNm[index] || 0,
       surfaceType: wheelSurfaces[index]?.surfaceType || 'dry-asphalt',
       surfaceGripScale: wheelSurfaces[index]?.gripScale ?? 1,
-      vehicleGripScale: inputs.enduranceEnabled ? 1 : (inputs.damageEffects?.tyreGripScaleByWheel?.[index] ?? 1),
+      vehicleGripScale: inputs.tyreConditions?.[index] ? 1 : (inputs.damageEffects?.tyreGripScaleByWheel?.[index] ?? 1),
       surfaceBrakingGripScale: wheelSurfaces[index]?.brakingGripScale ?? 1,
       surfaceWetness: wheelSurfaces[index]?.wetness ?? 0,
       puddleDepthM: wheelSurfaces[index]?.puddleDepthM ?? 0,
