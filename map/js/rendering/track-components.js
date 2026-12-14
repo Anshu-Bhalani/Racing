@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
 import { loadTrafficSignalAsset } from './track-assets.js';
 import { registerTrackComponentCollision } from '../core/track-component-collision.js';
 import { createTrackSurfaceMetadata } from '../core/track-surface-metadata.js';
@@ -19,6 +20,9 @@ import {
   transformModulePose,
 } from '../core/track-component-geometry.js';
 
+// Anisotropic filtering keeps the asphalt/gravel texture sharp at grazing angles far
+// down the road. WebGL clamps this to what the GPU supports; the cost is negligible.
+const TRACK_TEXTURE_ANISOTROPY = 8;
 const TRACK_COMPONENT_ASSET_BASE = new URL('../../assets/track-components/', import.meta.url);
 const componentAssetUrl = name => new URL(name, TRACK_COMPONENT_ASSET_BASE).href;
 let assetPromise = null;
@@ -41,7 +45,7 @@ function configureSurfaceMaterial(source) {
     if (!texture) continue;
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
-    texture.anisotropy = 4;
+    texture.anisotropy = TRACK_TEXTURE_ANISOTROPY;
   }
   return material;
 }
@@ -77,6 +81,10 @@ function prepareModernBarricadeParts(gltfScene, targetHeight = 1.8) {
     const materials = sourceMaterials.map(source => {
       const material = source.clone();
       material.side = THREE.DoubleSide;
+      if (material.map) {
+        material.map.anisotropy = TRACK_TEXTURE_ANISOTROPY;
+        material.map.needsUpdate = true;
+      }
       // The small authored cylinder is part of the support hardware; keep it
       // dark like the frame rather than allowing a default white material.
       if (object.name.startsWith('Cylinder') && material.color) {
@@ -156,7 +164,7 @@ async function loadStartFinishAssets() {
     stripeTexture.colorSpace = THREE.SRGBColorSpace;
     stripeTexture.wrapS = THREE.ClampToEdgeWrapping;
     stripeTexture.wrapT = THREE.ClampToEdgeWrapping;
-    stripeTexture.anisotropy = 4;
+    stripeTexture.anisotropy = TRACK_TEXTURE_ANISOTROPY;
     stripeTexture.needsUpdate = true;
     return {
       signalScene: signalGltf.scene,
@@ -349,6 +357,49 @@ function addTrackSurfaces(root, generated, path) {
   }
 }
 
+// Distances (metres from the camera) for the barricade levels of detail:
+//   0 .. NEAR   original geometry
+//   NEAR .. MID simplified copy of the same mesh (same UVs/material, so the yellow/black
+//               footplate keeps its real texture instead of a stretched box)
+//   MID .. FAR  very low-poly copy of the same mesh
+//   beyond FAR  hidden (the scene fog is already ~fully opaque there)
+export const BARRICADE_LOD_NEAR_M = 140;
+export const BARRICADE_LOD_MID_M = 560;
+export const BARRICADE_LOD_FAR_M = 1500;
+
+// Triangle budget of each simplified level, as a fraction of the original vertex count.
+const BARRICADE_MID_KEEP = 0.22;
+const BARRICADE_FAR_KEEP = 0.07;
+// Parts that are already tiny (the 2-triangle panel, the small cylinder) are never simplified.
+const BARRICADE_MIN_TRIANGLES_TO_SIMPLIFY = 120;
+
+function simplifiedPartGeometry(part, keepRatio, cacheKey) {
+  part.lodGeometries = part.lodGeometries || {};
+  if (part.lodGeometries[cacheKey]) return part.lodGeometries[cacheKey];
+  const source = part.geometry;
+  const triangles = (source.index ? source.index.count : source.attributes.position.count) / 3;
+  let result = source;
+  if (triangles >= BARRICADE_MIN_TRIANGLES_TO_SIMPLIFY) {
+    try {
+      const vertexCount = source.attributes.position.count;
+      const removeCount = vertexCount - Math.max(12, Math.floor(vertexCount * keepRatio));
+      const simplified = new SimplifyModifier().modify(source.clone(), removeCount);
+      const usable = simplified?.attributes?.position?.count >= 6
+        && (!simplified.index || simplified.index.count >= 3);
+      if (usable) {
+        simplified.computeBoundingBox();
+        simplified.computeBoundingSphere();
+        result = simplified;
+      }
+    } catch (error) {
+      // Keep the full-detail geometry if simplification fails: never a wrong-looking stand-in.
+      result = source;
+    }
+  }
+  part.lodGeometries[cacheKey] = result;
+  return result;
+}
+
 function addModernBarricades(root, path, collisionShapes) {
   const panelOffset = path.roadHalfWidth + path.runoffWidth + path.guardrailClearance;
   const sampledPlacements = sampleBoundaryBarrierPlacements(
@@ -383,22 +434,74 @@ function addModernBarricades(root, path, collisionShapes) {
     }));
   }
 
-  for (const part of assetsCache.barricadeParts) {
-    const instances = new THREE.InstancedMesh(part.geometry, part.material, placements.length);
-    instances.name = `modern-barricades-${part.name}`;
-    instances.castShadow = false;
-    instances.receiveShadow = false;
-    const unitScale = new THREE.Vector3(1, 1, 1);
-    const matrix = new THREE.Matrix4();
-    for (let index = 0; index < placements.length; index += 1) {
-      const placement = placements[index];
-      matrix.compose(placement.position, placement.rotation, unitScale);
-      instances.setMatrixAt(index, matrix);
+  // Rendering: each circuit has thousands of ~1,100-triangle barricades. One InstancedMesh
+  // per path can never be frustum-culled (its bounds cover the whole track), so the GPU drew
+  // millions of triangles per frame. Placements are therefore split into short consecutive
+  // chunks (they are generated in order along each side), and every chunk is a THREE.LOD:
+  //   near  -> original geometry, untouched look
+  //   mid   -> simplified copy of the real mesh (same UVs and material)
+  //   far   -> very low-poly copy of the real mesh, then hidden inside the fog
+  // Each chunk is also culled individually by the camera frustum.
+  const BARRICADE_CHUNK_SIZE = 32;
+  const BARRICADE_NEAR_M = BARRICADE_LOD_NEAR_M;
+  const BARRICADE_MID_M = BARRICADE_LOD_MID_M;
+  const BARRICADE_FAR_M = BARRICADE_LOD_FAR_M;
+  const unitScale = new THREE.Vector3(1, 1, 1);
+  const matrix = new THREE.Matrix4();
+  const centre = new THREE.Vector3();
+  // `start` advances to `chunkEnd` (not by a fixed step) so a chunk that is cut short at the
+  // boundary between the two road sides never leaves placements without a visual.
+  for (let start = 0, nextStart = 0; start < placements.length; start = nextStart) {
+    const end = Math.min(placements.length, start + BARRICADE_CHUNK_SIZE);
+    // Never mix the two sides of the road (or two paths) in one chunk.
+    let chunkEnd = start + 1;
+    while (chunkEnd < end && placements[chunkEnd].side === placements[start].side) chunkEnd += 1;
+    nextStart = chunkEnd;
+    centre.set(0, 0, 0);
+    for (let index = start; index < chunkEnd; index += 1) centre.add(placements[index].position);
+    centre.multiplyScalar(1 / (chunkEnd - start));
+    const lod = new THREE.LOD();
+    lod.name = 'modern-barricade-chunk';
+    lod.position.copy(centre);
+    lod.updateMatrix();
+    lod.matrixAutoUpdate = false;
+    const near = new THREE.Group();
+    const mid = new THREE.Group();
+    const far = new THREE.Group();
+    const count = chunkEnd - start;
+    for (const part of assetsCache.barricadeParts) {
+      const levels = [
+        [near, part.geometry, 'modern-barricades-'],
+        [mid, simplifiedPartGeometry(part, BARRICADE_MID_KEEP, 'mid'), 'modern-barricades-lod-mid-'],
+        [far, simplifiedPartGeometry(part, BARRICADE_FAR_KEEP, 'far'), 'modern-barricades-lod-far-'],
+      ];
+      for (const [group, geometry, prefix] of levels) {
+        const mesh = new THREE.InstancedMesh(geometry, part.material, count);
+        mesh.name = `${prefix}${part.name}`;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        for (let index = start; index < chunkEnd; index += 1) {
+          const placement = placements[index];
+          // Instance transforms are relative to the chunk centre (the LOD node carries the offset).
+          matrix.compose(
+            new THREE.Vector3(placement.position.x - centre.x, 0, placement.position.z - centre.z),
+            placement.rotation,
+            unitScale,
+          );
+          mesh.setMatrixAt(index - start, matrix);
+        }
+        mesh.instanceMatrix.needsUpdate = true;
+        mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+        mesh.computeBoundingBox();
+        mesh.computeBoundingSphere();
+        group.add(mesh);
+      }
     }
-    instances.instanceMatrix.needsUpdate = true;
-    instances.computeBoundingBox();
-    instances.computeBoundingSphere();
-    root.add(instances);
+    lod.addLevel(near, 0);
+    lod.addLevel(mid, BARRICADE_NEAR_M);
+    lod.addLevel(far, BARRICADE_MID_M);
+    lod.addLevel(new THREE.Group(), BARRICADE_FAR_M);
+    root.add(lod);
   }
 }
 
