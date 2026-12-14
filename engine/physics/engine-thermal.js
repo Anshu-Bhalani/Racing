@@ -49,3 +49,15 @@ export function stepEngineThermal(state, input = {}, vehicleConfig, dtSeconds = 
   state.critical = state.temperatureC >= finite(spec.criticalTemperatureC, 125);
   return state;
 }
+
+/** Reduce available combustion output only once the engine exceeds its warning band. */
+export function getEngineThermalPowerScale(state, vehicleConfig) {
+  if (!state || !vehicleConfig) return 1;
+  const spec = vehicleConfig.powertrain?.engine?.thermal || {};
+  const warning = finite(spec.warningTemperatureC, 112);
+  const critical = Math.max(warning + 5, finite(spec.criticalTemperatureC, 125));
+  const temperature = finite(state.temperatureC, warning - 1);
+  if (temperature <= warning) return 1;
+  const progress = clamp((temperature - warning) / (critical - warning), 0, 1);
+  return clamp(1 - progress * 0.28, 0.72, 1);
+}
