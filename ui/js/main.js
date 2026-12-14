@@ -19,7 +19,7 @@ root.innerHTML = appMarkup;
 const $ = id => document.getElementById(id);
 const app = root.querySelector('.app');
 
-/* The Home screen's Test card opens a standalone, car-free component viewer.
+/* The menu's "track components viewer" link opens a standalone, car-free component viewer.
    It is intentionally lazy-loaded so normal driving sessions do not pay the
    viewer's renderer / OrbitControls setup cost. */
 let trackComponentsViewer = null;
@@ -594,29 +594,192 @@ $('clearPhysicsResults')?.addEventListener('click', () => {
   }
 });
 
- document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') {
-    if (!physicsTestingOverlay.hidden) closePhysicsTesting();
-    setToolsOpen(false);
-    trackMapUI.setExpanded(false);
-  }
-});
+/* Escape is handled by the game-menu section (it closes whichever layer is open first). */
 
 /* --------------------------------------------------------------------------
    Car picker (home chips + header select stay in sync)
    -------------------------------------------------------------------------- */
 const carSelector = $('carSelector');
 const chips = [...root.querySelectorAll('[data-car-pick]')];
+const carSetupStorageKey = 'ferrari-porsche-live-vehicle-setup-v1';
+const carSetupControls = ['physicsMode', 'engineMap', 'hybridDeployment', 'tyreCompound', 'frontTyrePressure', 'rearTyrePressure', 'suspensionPreset', 'differentialPreset'];
+const carSetupDetailControls = ['engineMap', 'hybridDeployment', 'tyreCompound', 'frontTyrePressure', 'rearTyrePressure', 'suspensionPreset', 'differentialPreset'];
+const carSetupDefaults = {
+  laferrari: {
+    physicsMode: 'custom', engineMap: 'road', hybridDeployment: 'boost', tyreCompound: ferrariPhysicsConfig.tyres.defaultCompound || 'medium',
+    frontTyrePressure: String(ferrariPhysicsConfig.tyres.coldPressureKPa.front),
+    rearTyrePressure: String(ferrariPhysicsConfig.tyres.coldPressureKPa.rear),
+    suspensionPreset: 'sport', differentialPreset: 'balanced'
+  },
+  porsche992: {
+    physicsMode: 'custom', engineMap: 'road', hybridDeployment: 'boost', tyreCompound: porschePhysicsConfig.tyres.defaultCompound || 'medium',
+    frontTyrePressure: String(porschePhysicsConfig.tyres.coldPressureKPa.front),
+    rearTyrePressure: String(porschePhysicsConfig.tyres.coldPressureKPa.rear),
+    suspensionPreset: 'sport', differentialPreset: 'balanced'
+  }
+};
+let lastSetupCarId = null;
+
+function readSavedCarSetups() {
+  try { return JSON.parse(localStorage.getItem(carSetupStorageKey) || '{}') || {}; }
+  catch (error) {
+    console.warn('Vehicle setup preferences could not be read:', error);
+    return {};
+  }
+}
+
+function currentCarSetupValues() {
+  return Object.fromEntries(carSetupDetailControls.map(id => [id, $(id)?.value]));
+}
+
+function syncPhysicsModeUI(mode = $('physicsMode')?.value || 'custom') {
+  const random = mode === 'random';
+  for (const control of [$('physicsMode'), $('physicsModeHome')]) {
+    if (control) control.value = random ? 'random' : 'custom';
+  }
+  const group = $('carSetupGroup');
+  if (group) group.dataset.physicsMode = random ? 'random' : 'custom';
+  for (const id of carSetupDetailControls) {
+    const control = $(id);
+    if (control) control.disabled = random;
+  }
+  const note = $('physicsModeNote');
+  if (note) note.textContent = random
+    ? 'Random physics is generated once when each Solo session or Multiplayer race starts. These fields show the most recently generated values; switch to Custom to edit your own setup. In Multiplayer, all players in the same room use the same room-derived random seed.'
+    : 'Custom physics uses your saved detailed values in Solo and Multiplayer. Edit engine map, tyres, pressures, suspension, differential and Ferrari HY-KERS here.';
+}
+
+function updateCarSetupSummary() {
+  const get = id => $(id)?.value;
+  const mode = get('physicsMode') === 'random' ? 'Random physics' : 'Custom physics';
+  const engine = ({ road: 'Road', sport: 'Sport', wet: 'Wet' })[get('engineMap')] || 'Road';
+  const compound = ({ soft: 'Soft', medium: 'Medium', hard: 'Hard', intermediate: 'Intermediate', wet: 'Wet' })[get('tyreCompound')] || 'Medium';
+  const suspension = ({ road: 'Road', sport: 'Sport', track: 'Track' })[get('suspensionPreset')] || 'Sport';
+  const differential = ({ open: 'Open', balanced: 'Balanced', locked: 'High lock' })[get('differentialPreset')] || 'Balanced';
+  const frontPressure = get('frontTyrePressure') || '—';
+  const rearPressure = get('rearTyrePressure') || '—';
+  if ($('frontTyrePressureValue')) $('frontTyrePressureValue').textContent = `${frontPressure} kPa`;
+  if ($('rearTyrePressureValue')) $('rearTyrePressureValue').textContent = `${rearPressure} kPa`;
+  const hybrid = ({ balanced: 'Balanced HY-KERS', boost: 'Boost HY-KERS', harvest: 'Harvest HY-KERS' })[get('hybridDeployment')];
+  const status = $('carSetupStatus');
+  if (status) status.textContent = `${mode} · ${engine} map · ${compound} tyres · ${suspension} suspension · ${differential} differential · F/R ${frontPressure}/${rearPressure} kPa${get('hybridDeployment') && carSelector.value === 'laferrari' ? ` · ${hybrid || 'Boost HY-KERS'}` : ''}`;
+  const hybridSetting = $('hybridDeploymentSetting');
+  if (hybridSetting) hybridSetting.hidden = carSelector.value !== 'laferrari';
+}
+
+function loadCarSetupFor(carId) {
+  const all = readSavedCarSetups();
+  const saved = all?.[carId] || {};
+  const defaults = carSetupDefaults[carId] || carSetupDefaults.laferrari;
+  const mode = saved.physicsMode === 'random' ? 'random' : 'custom';
+  const customValues = saved.customSettings || Object.fromEntries(carSetupDetailControls.map(id => [id, saved[id] ?? defaults[id]]));
+  const effectiveRandomValues = saved.randomizedSettings || Object.fromEntries(carSetupDetailControls.map(id => [id, saved[id] ?? customValues[id] ?? defaults[id]]));
+  const source = mode === 'random' ? effectiveRandomValues : customValues;
+  for (const id of carSetupDetailControls) {
+    const control = $(id);
+    if (!control) continue;
+    const value = source[id] ?? defaults[id];
+    if (value === undefined || value === null) continue;
+    if (control.tagName === 'SELECT' && ![...control.options].some(option => option.value === String(value))) continue;
+    control.value = String(value);
+  }
+  if ($('physicsMode')) $('physicsMode').value = mode;
+  if ($('physicsModeHome')) $('physicsModeHome').value = mode;
+  lastSetupCarId = carId;
+  syncPhysicsModeUI(mode);
+  updateCarSetupSummary();
+}
+
+function saveCarSetup() {
+  const carId = carSelector.value;
+  const all = readSavedCarSetups();
+  const existing = all[carId] || {};
+  const mode = $('physicsMode')?.value === 'random' ? 'random' : 'custom';
+  const currentValues = currentCarSetupValues();
+  const defaults = carSetupDefaults[carId] || carSetupDefaults.laferrari;
+  const fallbackCustom = Object.fromEntries(carSetupDetailControls.map(id => [id, existing[id] ?? defaults[id]]));
+  const customSettings = mode === 'custom'
+    ? currentValues
+    : (existing.customSettings || fallbackCustom);
+  const randomizedSettings = mode === 'random'
+    ? currentValues
+    : (existing.randomizedSettings || null);
+  all[carId] = {
+    ...existing,
+    ...currentValues,
+    physicsMode: mode,
+    customSettings,
+    randomizedSettings
+  };
+  try { localStorage.setItem(carSetupStorageKey, JSON.stringify(all)); }
+  catch (error) { console.warn('Vehicle setup preferences could not be saved:', error); }
+  syncPhysicsModeUI(mode);
+  updateCarSetupSummary();
+}
+
+function handlePhysicsModeChange(mode) {
+  const nextMode = mode === 'random' ? 'random' : 'custom';
+  const carId = carSelector.value;
+  const all = readSavedCarSetups();
+  const existing = all[carId] || {};
+  const defaults = carSetupDefaults[carId] || carSetupDefaults.laferrari;
+  const currentValues = currentCarSetupValues();
+  const customSettings = existing.customSettings || (existing.physicsMode === 'random'
+    ? Object.fromEntries(carSetupDetailControls.map(id => [id, existing[id] ?? defaults[id]]))
+    : currentValues);
+  all[carId] = { ...existing, physicsMode: nextMode, customSettings };
+  try { localStorage.setItem(carSetupStorageKey, JSON.stringify(all)); }
+  catch (error) { console.warn('Physics mode preference could not be saved:', error); }
+  if (nextMode === 'custom') {
+    for (const id of carSetupDetailControls) {
+      const control = $(id);
+      const value = customSettings[id] ?? defaults[id];
+      if (control && value !== undefined) control.value = String(value);
+    }
+  }
+  syncPhysicsModeUI(nextMode);
+  updateCarSetupSummary();
+  for (const id of carSetupDetailControls) $(id)?.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+for (const id of carSetupDetailControls) {
+  const control = $(id);
+  control?.addEventListener('input', updateCarSetupSummary);
+  control?.addEventListener('change', saveCarSetup);
+}
+$('physicsMode')?.addEventListener('change', event => handlePhysicsModeChange(event.currentTarget.value));
+$('physicsModeHome')?.addEventListener('change', event => handlePhysicsModeChange(event.currentTarget.value));
+
+// The engine dispatches this after it has generated and applied a random
+// session setup. Persist it separately from the player's saved Custom setup.
+window.addEventListener('fp:physics-profile-applied', event => {
+  if (event.detail?.mode !== 'random') return;
+  const detail = event.detail.settings || {};
+  const map = {
+    engineMap: detail.engineMap,
+    hybridDeployment: detail.hybridDeployment,
+    tyreCompound: detail.tyreCompound,
+    frontTyrePressure: detail.frontTyrePressureKPa,
+    rearTyrePressure: detail.rearTyrePressureKPa,
+    suspensionPreset: detail.suspensionPreset,
+    differentialPreset: detail.differentialPreset
+  };
+  for (const [id, value] of Object.entries(map)) if ($(id) && value !== undefined) $(id).value = String(value);
+  saveCarSetup();
+});
 
 function syncCar() {
   const id = carSelector.value;
   app.dataset.car = id;
   chips.forEach(chip => chip.setAttribute('aria-checked', String(chip.dataset.carPick === id)));
+  if (lastSetupCarId !== id) loadCarSetupFor(id);
+  else updateCarSetupSummary();
 }
+// Menu car cards only record the choice. The engine is told about it when the
+// session starts (see launchSession), so picking a car loads nothing.
 chips.forEach(chip => chip.addEventListener('click', () => {
   if (carSelector.disabled || carSelector.value === chip.dataset.carPick) return;
   carSelector.value = chip.dataset.carPick;
-  carSelector.dispatchEvent(new Event('change', { bubbles: true }));
   syncCar();
 }));
 carSelector.addEventListener('change', syncCar);
@@ -658,7 +821,7 @@ window.addEventListener('keydown', event => {
 /* --------------------------------------------------------------------------
    Live HUD mirroring
    The engine writes plain text into the original readouts. We read those and
-   drive the big speed number, RPM bar, telemetry meters and loading chip.
+   drive the big speed number, RPM bar and telemetry meters.
    -------------------------------------------------------------------------- */
 const REDLINE_RPM = 9000;
 const hudSpeed = $('hudSpeed');
@@ -668,15 +831,12 @@ const speedValue = $('speedValue');
 const rpmValue = $('rpmValue');
 const gearValue = $('gearValue');
 const loading = $('loading');
-const homeLoad = $('homeLoad');
-const homeLoadText = $('homeLoadText');
-const homeLoadBar = $('homeLoadBar');
 const progressBar = $('progressBar');
 const meters = [...root.querySelectorAll('[data-bar]')].map(el => ({
   el,
   src: $(el.dataset.bar),
   bi: Number(el.dataset.bi) || 0,
-  bar: el.querySelector('.tm-bar u'),
+  bar: el.querySelector('.meter-bar u'),
   last: null
 }));
 const digits = s => parseInt(String(s).replace(/[^\d]/g, ''), 10) || 0;
@@ -725,17 +885,8 @@ function tick() {
     if (m.src.dataset.level) m.el.dataset.level = m.src.dataset.level;
   }
 
-  // Home screen: show car-loading progress
-  const state = loading.classList.contains('failed') ? 'error' : loading.classList.contains('done') ? 'ready' : 'loading';
-  if (state !== last.ls) {
-    last.ls = state;
-    homeLoad.dataset.state = state;
-    homeLoadText.textContent = state === 'ready' ? 'Car ready' : state === 'error' ? 'Could not load car' : 'Loading car…';
-  }
-  if (state === 'loading') {
-    const w = progressBar.style.width || '0%';
-    if (w !== last.lw) { last.lw = w; homeLoadBar.style.width = w; }
-  }
+  // Session label in the top bar follows the engine's mode
+  if (app.dataset.mode !== last.mode) { last.mode = app.dataset.mode; updateModePill(); }
 
   // Chips follow the select's disabled state while a model is loading
   if (carSelector.disabled !== last.cd) {
@@ -748,23 +899,479 @@ function tick() {
 }
 requestAnimationFrame(tick);
 
-/* --------------------------------------------------------------------------
-   Boot the game engine
-   -------------------------------------------------------------------------- */
-async function boot() {
-  try {
-    await import('../../engine/game-engine.js');
-  } catch (error) {
-    console.error(error);
-    // The initial UI has been replaced by the startup error screen; no need
-    // to keep mirroring detached HUD nodes on every animation frame.
-    uiTickEnabled = false;
-    const detail = String(error?.message || error);
-    const hint = /module specifier|importmap|three/i.test(detail)
-      ? 'Three.js could not be loaded. Use an up-to-date browser, check your internet connection, and open this project through a local web server.'
-      : 'Open the project through a local web server (not directly from the file system) so the models, audio and JavaScript modules can load.';
-    const esc = s => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    root.innerHTML = `<main class="startup-error"><div><h1>Simulator could not start</h1><p>${esc(detail)}</p><p>${esc(hint)}</p></div></main>`;
+/* ==========================================================================
+   Settings drawer tabs
+   ========================================================================== */
+const sheetTabs = [...root.querySelectorAll('[data-sheet-tab]')];
+const sheetPanes = [...root.querySelectorAll('[data-sheet-pane]')];
+function showSheetTab(name) {
+  sheetTabs.forEach(tab => {
+    const on = tab.dataset.sheetTab === name;
+    tab.classList.toggle('is-active', on);
+    tab.setAttribute('aria-selected', String(on));
+  });
+  sheetPanes.forEach(pane => { pane.hidden = pane.dataset.sheetPane !== name; });
+}
+sheetTabs.forEach(tab => tab.addEventListener('click', () => showSheetTab(tab.dataset.sheetTab)));
+// Long-pressing the mini-map jumps straight to the key-binding editor.
+const openSettings = (tab) => { if (tab) showSheetTab(tab); setToolsOpen(true); };
+
+/* ==========================================================================
+   Main menu
+   --------------------------------------------------------------------------
+   Everything below runs WITHOUT the game engine. The engine, the car model,
+   the circuit and the audio are only requested by launchSession(), which is
+   called from the Start button.
+   ========================================================================== */
+const CAR_NAMES = { laferrari: 'LaFerrari', porsche992: 'Porsche 911 GT3 R' };
+const SOLO_MODE_NAMES = {
+  'free-drive': 'Free Drive', practice: 'Practice', 'time-trial': 'Time Trial',
+  'circuit-race': 'Circuit Race', 'hot-lap-challenge': 'Hot Lap Challenge'
+};
+const menuTabs = [...root.querySelectorAll('[data-menu-tab]')];
+const menuStart = $('menuStart');
+const menuError = $('menuError');
+let menuTab = 'solo';
+
+function showMenuError(message) {
+  menuError.textContent = message || '';
+  menuError.hidden = !message;
+}
+function selectMenuTab(name) {
+  menuTab = name === 'multiplayer' ? 'multiplayer' : 'solo';
+  menuTabs.forEach(tab => {
+    const on = tab.dataset.menuTab === menuTab;
+    tab.classList.toggle('is-active', on);
+    tab.setAttribute('aria-selected', String(on));
+  });
+  $('panelSolo').hidden = menuTab !== 'solo';
+  $('panelMulti').hidden = menuTab !== 'multiplayer';
+  showMenuError('');
+}
+menuTabs.forEach(tab => tab.addEventListener('click', () => selectMenuTab(tab.dataset.menuTab)));
+
+// The lap selector only matters for lap-based modes.
+const soloModeSelect = $('soloRaceMode');
+const soloLapsSelect = $('soloRaceLaps');
+const soloHint = $('soloRaceSetupHint');
+const SOLO_HINTS = {
+  'free-drive': 'Free Drive has no lap limit. Explore the circuit at your own pace.',
+  practice: 'Practice runs the grid without a result. Set laps freely.',
+  'time-trial': 'Time Trial: set your fastest lap against the clock and your ghost.',
+  'circuit-race': 'Circuit Race: a rolling grid start against AI drivers, with a 3-second light sequence.',
+  'hot-lap-challenge': 'Hot Lap Challenge: one flying lap, every sector counts.'
+};
+function syncSoloSetup() {
+  const mode = soloModeSelect.value;
+  soloLapsSelect.disabled = mode === 'free-drive';
+  if (soloHint) soloHint.textContent = SOLO_HINTS[mode] || '';
+}
+soloModeSelect.addEventListener('change', syncSoloSetup);
+syncSoloSetup();
+
+/* ==========================================================================
+   Loading screen
+   --------------------------------------------------------------------------
+   The engine reports progress in its own, non-monotonic way (0 → 100 → 84 …).
+   This controller turns that into one smooth bar that never moves backwards,
+   split into phases so the whole launch reads 0 → 100 %.
+   ========================================================================== */
+const ld = {
+  el: $('loading'), fill: $('loadFill'), percent: $('loadPercent'), bar: $('loadBar'),
+  title: $('loadTitle'), sub: $('loadSub'),
+  steps: Object.fromEntries([...root.querySelectorAll('#loadSteps [data-step]')].map(li => [li.dataset.step, li])),
+  shown: 0, target: 0, ceiling: 0, raf: 0, lastFrame: 0, phaseStart: 0, phase: null, phases: [], hideTimer: 0
+};
+
+function ldRender() {
+  const value = Math.max(0, Math.min(100, ld.shown));
+  ld.fill.style.width = `${value.toFixed(1)}%`;
+  const rounded = Math.floor(value);
+  if (ld.percent.textContent !== String(rounded)) {
+    ld.percent.textContent = String(rounded);
+    ld.bar.setAttribute('aria-valuenow', String(rounded));
   }
 }
-boot();
+function ldFrame(now) {
+  if (ld.el.dataset.active !== 'true') { ld.raf = 0; return; }
+  const dt = Math.min(0.5, Math.max(0.001, (now - (ld.lastFrame || now)) / 1000));
+  ld.lastFrame = now;
+  if (ld.phase && !ld.phase.signalled) {
+    // While waiting on something with no byte-level progress, creep towards
+    // (but never reach) the end of the current phase.
+    const elapsed = (now - ld.phaseStart) / 1000;
+    const span = ld.phase.to - ld.phase.from;
+    const creep = ld.phase.from + span * 0.9 * (1 - Math.exp(-elapsed / ld.phase.tau));
+    ld.target = Math.max(ld.target, creep);
+  }
+  const goal = Math.min(100, ld.target);
+  // Time-based easing so the bar looks the same at any frame rate.
+  if (goal > ld.shown) ld.shown += (goal - ld.shown) * (1 - Math.exp(-dt / 0.22)) + dt * 0.4;
+  if (ld.shown > goal) ld.shown = goal;
+  ldRender();
+  ld.raf = requestAnimationFrame(ldFrame);
+}
+function ldSetStep(key, state) {
+  const li = ld.steps[key];
+  if (li) li.dataset.state = state;
+}
+function ldPhase(key, from, to, tau) {
+  ld.phase = { key, from, to, tau, signalled: false };
+  ld.phaseStart = performance.now();
+  ld.target = Math.max(ld.target, from);
+  const order = ['engine', 'vehicle', 'track', 'ready'];
+  order.forEach(step => {
+    const idx = order.indexOf(step);
+    const cur = order.indexOf(key);
+    if (ld.steps[step]?.hidden) return;
+    ldSetStep(step, idx < cur ? 'done' : idx === cur ? 'active' : 'pending');
+  });
+}
+function ldSignal(value) {            // real progress information for the current phase
+  if (ld.phase) ld.phase.signalled = true;
+  ld.target = Math.max(ld.target, value);
+}
+function ldText(title, sub) {
+  if (title !== undefined && ld.title.textContent !== title) ld.title.textContent = title;
+  if (sub !== undefined && ld.sub.textContent !== sub) ld.sub.textContent = sub;
+}
+function ldShow(plan, phases) {
+  clearTimeout(ld.hideTimer);
+  ld.phases = phases;
+  ld.shown = 0; ld.target = 0; ld.phase = null; ld.lastFrame = 0;
+  ld.el.classList.remove('failed');
+  $('loadCarName').textContent = CAR_NAMES[plan.carId] || 'Your car';
+  $('loadKicker').textContent = plan.mode === 'multiplayer' ? 'Preparing multiplayer' : 'Preparing your session';
+  $('loadSession').textContent = plan.label;
+  ld.steps.track.hidden = plan.mode === 'multiplayer';
+  const readyLabel = ld.steps.ready.querySelector('span');
+  if (readyLabel) readyLabel.textContent = plan.mode === 'multiplayer' ? 'Multiplayer lobby' : 'Driving systems';
+  Object.values(ld.steps).forEach(li => { li.dataset.state = 'pending'; });
+  ldRender();
+  ld.el.dataset.active = 'true';
+  ld.el.setAttribute('aria-busy', 'true');
+  if (!ld.raf) ld.raf = requestAnimationFrame(ldFrame);
+}
+function ldFinish() {
+  ld.phase = null;
+  ld.target = 100;
+  Object.values(ld.steps).forEach(li => { if (!li.hidden) li.dataset.state = 'done'; });
+  ld.shown = 100;                       // the bar's CSS transition animates the last stretch
+  ldRender();
+  return new Promise(resolve => {
+    ld.hideTimer = setTimeout(() => {
+      ld.el.dataset.active = 'false';
+      ld.el.setAttribute('aria-busy', 'false');
+      resolve();
+    }, 450);
+  });
+}
+function ldHide() {
+  clearTimeout(ld.hideTimer);
+  ld.el.dataset.active = 'false';
+  ld.el.setAttribute('aria-busy', 'false');
+}
+function ldFail(message) {
+  ld.phase = null;
+  ld.el.classList.add('failed');
+  if (message) $('errorText').textContent = message;
+}
+
+// Mirror the engine's own messages (it writes #loadTitle/#loadSub itself) and
+// read its raw 0-100 value to drive the circuit phase.
+function engineProgress() { return parseFloat(progressBar.style.width) || 0; }
+function waitFor(test, { timeout = 0, label = 'operation' } = {}) {
+  return new Promise((resolve, reject) => {
+    const started = performance.now();
+    const check = () => {
+      let result;
+      try { result = test(); } catch (error) { reject(error); return; }
+      if (result) { resolve(result); return; }
+      if (timeout && performance.now() - started > timeout) { reject(new Error(`${label} timed out.`)); return; }
+      requestAnimationFrame(check);
+    };
+    check();
+  });
+}
+
+/* ==========================================================================
+   Session launcher
+   ========================================================================== */
+let enginePromise = null;
+let engineReady = false;
+let engineCarId = null;      // car currently loaded inside the engine
+let launching = false;
+let lastPlan = null;
+let uiOwnsFullscreen = false;
+
+function readPlan() {
+  const carId = carSelector.value in CAR_NAMES ? carSelector.value : 'laferrari';
+  if (menuTab === 'multiplayer') {
+    return { mode: 'multiplayer', carId, label: 'Multiplayer · online lobby' };
+  }
+  const length = Number($('randomTrackLength').value);
+  const seedText = $('soloTrackSeed').value.trim();
+  if (!Number.isInteger(length) || length < 1 || length > 20) throw new Error('Choose a circuit length between 1 km and 20 km.');
+  if (seedText !== '') {
+    const seed = Number(seedText);
+    if (!Number.isInteger(seed) || seed < 1 || seed > 4294967295) throw new Error('Circuit seed must be a whole number from 1 to 4,294,967,295, or left empty.');
+  }
+  const raceMode = soloModeSelect.value;
+  const laps = Number(soloLapsSelect.value);
+  const lapPart = raceMode === 'free-drive' ? '' : ` · ${laps} ${laps === 1 ? 'lap' : 'laps'}`;
+  return { mode: 'solo', carId, label: `Solo · ${SOLO_MODE_NAMES[raceMode]} · ${length} km circuit${lapPart}` };
+}
+
+function requestGameFullscreen() {
+  // Must run synchronously inside the Start click so the browser allows it.
+  if (document.fullscreenElement || !app.requestFullscreen) return;
+  try {
+    const result = app.requestFullscreen();
+    uiOwnsFullscreen = true;
+    result?.catch?.(() => { uiOwnsFullscreen = false; });
+  } catch (_) { uiOwnsFullscreen = false; }
+}
+function releaseGameFullscreen() {
+  if (uiOwnsFullscreen && document.fullscreenElement === app) document.exitFullscreen?.().catch?.(() => {});
+  uiOwnsFullscreen = false;
+}
+
+async function importEngine(plan) {
+  if (engineReady) return;
+  if (!enginePromise) {
+    // The engine reads this once, when it is first imported: it loads only the
+    // chosen car and leaves circuit building to the session start below.
+    window.__fpLaunchPlan = { carId: plan.carId, deferCircuit: true };
+    loading_resetFlags();
+    enginePromise = import('../../engine/game-engine.js');
+    enginePromise.catch(() => { enginePromise = null; });
+  }
+  ldPhase('engine', 0, plan.mode === 'solo' ? 14 : 22, 2.2);
+  ldText('Starting the game engine…', 'Loading the 3D renderer and physics modules.');
+  await enginePromise;
+  ldSignal(ld.phase.to);
+
+  // The engine now loads the chosen car, its sounds and driving systems.
+  const carEnd = plan.mode === 'solo' ? 52 : 88;
+  ldPhase('vehicle', ld.phase.to, carEnd, 3.2);
+  const mirror = setInterval(() => {
+    const title = loadTitleEl.textContent;
+    if (/audio/i.test(title)) ldSignal(ld.phase.from + (carEnd - ld.phase.from) * 0.7);
+    ldText(title, loadSubEl.textContent);
+  }, 120);
+  try {
+    await waitFor(() => loading.classList.contains('failed') ? 'failed' : loading.classList.contains('done') ? 'done' : '', { timeout: 240000, label: 'Loading the car' });
+    if (loading.classList.contains('failed')) throw new Error($('errorText').textContent || 'The car could not be loaded.');
+  } finally { clearInterval(mirror); }
+  engineReady = true;
+  engineCarId = plan.carId;
+  ldSignal(carEnd);
+}
+const loadTitleEl = $('loadTitle');
+const loadSubEl = $('loadSub');
+function loading_resetFlags() { loading.classList.remove('done', 'failed'); }
+
+async function swapCarIfNeeded(plan) {
+  if (engineCarId === plan.carId) return;
+  ldPhase('vehicle', 4, 40, 2.5);
+  ldText(`Loading ${CAR_NAMES[plan.carId]}…`, 'Preparing the vehicle, wheels and sound.');
+  loading_resetFlags();
+  carSelector.value = plan.carId;
+  carSelector.dispatchEvent(new Event('change', { bubbles: true }));
+  const mirror = setInterval(() => ldText(loadTitleEl.textContent, loadSubEl.textContent), 120);
+  try {
+    await waitFor(() => loading.classList.contains('failed') ? 'failed' : loading.classList.contains('done') ? 'done' : '', { timeout: 240000, label: 'Loading the car' });
+    if (loading.classList.contains('failed')) throw new Error($('errorText').textContent || 'The car could not be loaded.');
+  } finally { clearInterval(mirror); }
+  engineCarId = plan.carId;
+  ldSignal(40);
+}
+
+async function startSolo(plan, warm) {
+  const from = ld.target;
+  ldPhase('track', Math.max(from, warm ? 0 : 52), 98, 6);
+  const error = $('worldPickerError');
+  error.hidden = true;
+  loading_resetFlags();
+  $('generateRandomWorld').click();            // engine reads the menu form
+  const mirror = setInterval(() => {
+    ldText(loadTitleEl.textContent, loadSubEl.textContent);
+    const pct = engineProgress();
+    ldSignal(ld.phase.from + (ld.phase.to - ld.phase.from) * Math.min(1, pct / 100));
+    if (pct >= 90) ldSetStep('ready', 'active');
+  }, 100);
+  try {
+    const outcome = await waitFor(() => {
+      if (!error.hidden && error.textContent) return 'error';
+      if (loading.classList.contains('done') && app.dataset.mode === 'open-world') return 'done';
+      return '';
+    });
+    if (outcome === 'error') {
+      const failure = new Error(error.textContent);
+      failure.recoverable = true;               // the engine has already returned to the menu
+      throw failure;
+    }
+  } finally { clearInterval(mirror); }
+}
+
+async function startMultiplayer() {
+  ldPhase('ready', Math.max(ld.target, 88), 99, 0.8);
+  ldText('Opening the multiplayer lobby…', 'Connecting the room tools.');
+  root.querySelector('.engine-hooks [data-game-mode="multiplayer"]').click();
+  await waitFor(() => app.dataset.mode === 'multiplayer', { timeout: 8000, label: 'Opening the lobby' });
+}
+
+async function launchSession() {
+  if (launching) return;
+  showMenuError('');
+  let plan;
+  try { plan = readPlan(); }
+  catch (error) { showMenuError(error.message); return; }
+
+  launching = true;
+  lastPlan = plan;
+  menuStart.disabled = true;
+  if (plan.mode === 'solo') requestGameFullscreen();     // inside the click gesture
+  const warm = engineReady;
+  ldShow(plan, []);
+  try {
+    await importEngine(plan);
+    await swapCarIfNeeded(plan);
+    if (plan.mode === 'solo') await startSolo(plan, warm);
+    else await startMultiplayer();
+    await ldFinish();
+    refreshSessionUI();
+  } catch (error) {
+    console.error('Session start failed:', error);
+    if (error.recoverable) {
+      // The engine is already back on the menu showing its own message.
+      ldHide();
+      showMenuError(error.message);
+      releaseGameFullscreen();
+    } else {
+      ldFail(String(error?.message || error));
+    }
+  } finally {
+    launching = false;
+    menuStart.disabled = false;
+  }
+}
+menuStart.addEventListener('click', launchSession);
+$('loadRetry').addEventListener('click', () => {
+  ld.el.classList.remove('failed');
+  ldHide();
+  if (lastPlan) {
+    selectMenuTab(lastPlan.mode);
+    launchSession();
+  }
+});
+$('loadBack').addEventListener('click', () => {
+  ld.el.classList.remove('failed');
+  ldHide();
+  releaseGameFullscreen();
+  if (engineReady && app.dataset.mode !== 'menu') $('returnHome').click();
+});
+
+// If the engine returns to the menu (Exit to main menu), release fullscreen
+// we asked for and refresh the menu.
+new MutationObserver(() => {
+  if (app.dataset.mode === 'menu') {
+    releaseGameFullscreen();
+    closePause();
+    $('soloResults').hidden = true;
+    selectMenuTab(menuTab);
+    syncCar();
+  }
+}).observe(app, { attributes: true, attributeFilter: ['data-mode'] });
+
+// Keep our idea of the loaded car in step with changes made inside the game.
+carSelector.addEventListener('change', () => { if (engineReady && !launching) engineCarId = carSelector.value; });
+
+/* ==========================================================================
+   Top bar label + game menu (opens over the live game)
+   ========================================================================== */
+const modePillText = $('modePillText');
+function updateModePill() {
+  const mode = app.dataset.mode;
+  let text = 'Free drive';
+  if (mode === 'multiplayer') text = 'Multiplayer';
+  else if (mode === 'open-world') text = `Solo · ${$('soloRaceModeLabel')?.textContent?.trim() || SOLO_MODE_NAMES[soloModeSelect.value] || 'Drive'}`;
+  else if (mode === 'test') text = 'Test drive';
+  if (modePillText.textContent !== text) modePillText.textContent = text;
+}
+function refreshSessionUI() { updateModePill(); setDockHeight(); }
+
+const pauseMenu = $('pauseMenu');
+const inGame = () => ['test', 'open-world', 'multiplayer'].includes(app.dataset.mode);
+const pauseOpen = () => !pauseMenu.hidden;
+function openPause() {
+  if (!inGame() || pauseOpen() || launching) return;
+  updateModePill();
+  $('pauseMode').textContent = modePillText.textContent;
+  pauseMenu.hidden = false;
+  window.dispatchEvent(new Event('blur'));        // let go of every held driving input
+  $('pauseResume').focus({ preventScroll: true });
+}
+function closePause() { pauseMenu.hidden = true; }
+$('pauseButton').addEventListener('click', openPause);
+$('pauseResume').addEventListener('click', closePause);
+$('pauseSettings').addEventListener('click', () => { closePause(); openSettings(); });
+for (const id of ['resetCar', 'multiplayerToggle', 'returnHome']) $(id).addEventListener('click', closePause);
+pauseMenu.addEventListener('pointerdown', event => { if (event.target === pauseMenu) closePause(); });
+
+// While the menu is open, the keyboard must not drive the car.
+window.addEventListener('keydown', event => {
+  if (!pauseOpen() || event.key === 'Escape') return;
+  if (event.ctrlKey && event.code === 'Tab') return;      // settings shortcut keeps working
+  event.stopImmediatePropagation();
+}, { capture: true });
+
+// Escape closes the top-most layer; with nothing open it opens the game menu.
+window.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.repeat) return;
+  if (listeningForBinding) return;                          // Escape cancels a key change instead
+  if (!physicsTestingOverlay.hidden) { closePhysicsTesting(); return; }
+  if (toolsPanel.classList.contains('is-open')) { setToolsOpen(false); return; }
+  if (trackMapUI?.isExpanded?.()) { trackMapUI.setExpanded(false); return; }
+  if (pauseOpen()) { closePause(); return; }
+  const lobby = $('multiplayerPanel');
+  if (lobby && !lobby.hidden) return;
+  const results = [$('mpRaceResultsOverlay'), $('soloResults')];
+  if (results.some(el => el && !el.hidden)) return;
+  openPause();
+});
+
+/* ==========================================================================
+   Solo session results (shown when the engine reports "SESSION FINISHED")
+   ========================================================================== */
+const soloResults = $('soloResults');
+const soloStatusEl = $('soloRaceStatus');
+let soloResultsShownFor = '';
+function readSoloResults() {
+  const status = soloStatusEl.textContent || '';
+  if (!/^SESSION FINISHED/i.test(status)) { soloResultsShownFor = ''; return; }
+  if (soloResultsShownFor === status || app.dataset.mode !== 'open-world') return;
+  soloResultsShownFor = status;
+  const total = (status.match(/TOTAL\s+([\d:.]+)/i) || [])[1] || '—';
+  const grid = ($('soloRaceGridLabel').textContent || '').trim();
+  const place = (grid.match(/P\d+(?:\/\d+)?/i) || [])[0];
+  $('soloResultsMode').textContent = ($('soloRaceModeLabel').textContent || 'SESSION').trim();
+  $('soloResultsPlace').textContent = place ? `Finished in ${place.toUpperCase()}.` : 'Well driven.';
+  $('soloResultsTotal').textContent = total;
+  $('soloResultsBest').textContent = ($('soloRaceBestTime').textContent || '—').trim();
+  $('soloResultsLast').textContent = ($('soloRacePreviousTime').textContent || '').replace(/^PREVIOUS\s*/i, '').trim() || '—';
+  $('soloResultsSectors').textContent = ($('soloRaceSectorTimes').textContent || '—').trim();
+  soloResults.hidden = false;
+  $('soloResultsAgain').focus({ preventScroll: true });
+}
+new MutationObserver(readSoloResults).observe(soloStatusEl, { childList: true, characterData: true, subtree: true });
+$('soloResultsContinue').addEventListener('click', () => { soloResults.hidden = true; });
+$('soloResultsMenu').addEventListener('click', () => { soloResults.hidden = true; $('returnHome').click(); });
+$('soloResultsAgain').addEventListener('click', async () => {
+  soloResults.hidden = true;
+  const plan = lastPlan;
+  $('returnHome').click();
+  // Wait for the engine to be back on the menu, then start the same session again.
+  try { await waitFor(() => app.dataset.mode === 'menu', { timeout: 4000 }); } catch (_) { return; }
+  if (plan?.mode === 'solo') { selectMenuTab('solo'); launchSession(); }
+});
